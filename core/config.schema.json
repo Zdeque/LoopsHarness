@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LOOPS per-project configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["project_name", "max_retries", "gates", "plugins", "worker_constraints"],
+  "properties": {
+    "project_name": {
+      "type": "string",
+      "description": "Human-readable name of the target project this LOOPS workspace is installed into."
+    },
+    "max_retries": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of consecutive GATE/REVIEW failures tolerated before the circuit breaker trips. The breaker trips on the (max_retries + 1)th failure."
+    },
+    "gates": {
+      "type": "array",
+      "description": "Ordered list of deterministic shell commands run by `loops.py gate`. Execution stops at the first non-zero exit code.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "cmd"],
+        "properties": {
+          "name": { "type": "string" },
+          "cmd": { "type": "string" }
+        }
+      }
+    },
+    "plugins": {
+      "type": "array",
+      "description": "Optional plugins run after every gate passes. Disabled plugins are skipped.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "enabled", "cmd"],
+        "properties": {
+          "name": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "cmd": { "type": "string" }
+        }
+      }
+    },
+    "worker_constraints": {
+      "type": "array",
+      "description": "Free-text constraints appended to every dispatched worker prompt.",
+      "items": { "type": "string" }
+    }
+  }
+}
