@@ -3,6 +3,7 @@
 - **Loop:** `loop_01`
 - **Created At:** `YYYY-MM-DD`
 - **Status:** `DRAFT` <!-- Change to READY or run `python .loops/loops.py seed` when filled -->
+- **Approved By:** `PENDING`
 
 ---
 

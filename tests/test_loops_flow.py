@@ -54,8 +54,21 @@ class LoopsTestCase(unittest.TestCase):
         self.loops_py = self.target / ".loops" / "loops.py"
         # Override config.json gates with cheap sys.executable -c commands
         self._override_config()
+        # Set up a git repo with a base commit (B2 scope_check needs this).
+        subprocess.run(["git", "init", "-q"], cwd=self.target, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=T", "-c", "user.email=t@e", "add", "-A"],
+            cwd=self.target, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "base"],
+            cwd=self.target, capture_output=True,
+        )
         # Collect stderr across the whole test for set_field warning checks
         self._all_stderr = []
+        # Incrementing counter so each fill call writes distinct content
+        # (the A1 baseline check rejects identical rewrites on a retry).
+        self._fill_counter = 0
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -78,6 +91,7 @@ class LoopsTestCase(unittest.TestCase):
     def run_cmd(self, *args, env_extra=None):
         env = dict(os.environ)
         env.pop("LOOPS_MODE", None)
+        env.setdefault("LOOPS_APPROVER", "Test Human")
         if env_extra:
             env.update(env_extra)
         r = subprocess.run(
@@ -118,17 +132,41 @@ class LoopsTestCase(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as fh:
             fh.write(content)
 
+    def _marker(self):
+        """Return a distinct marker line per call (for the A1 baseline check)."""
+        self._fill_counter += 1
+        return f"<!-- filled by test worker #{self._fill_counter} -->"
+
     def fill_seed(self):
-        # start from the seeded template and append a marker line
         text = self._seeded_template("00_seed.md")
-        text = text + "\n<!-- filled by test worker -->\n"
+        # Fill the C4 required fields so `seed` doesn't refuse.
+        # Use direct text replacement since these are bullet-list fields,
+        # not sign-off fields that set_field can find.
+        text = text.replace(
+            "- **Core Problem / Goal:** ",
+            "- **Core Problem / Goal:** Build a demo app.",
+            1,
+        )
+        text = text.replace(
+            "- **Primary User:** ",
+            "- **Primary User:** End user.",
+            1,
+        )
+        text = text.replace(
+            "- **Observable Outcome:**",
+            "- **Observable Outcome:** App ships and runs.",
+            1,
+        )
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("00_seed.md", text)
 
     def fill_sinais(self):
-        # start from the seeded template; ensure Option A/B headings exist
         text = self._seeded_template("01_sinais.md")
+        # Replace placeholder option titles with real ones (C3 check needs 2+ real titles).
+        text = text.replace("### Option A: `<Short Candidate Title>`", "### Option A: `First`")
+        text = text.replace("### Option B: `<Short Candidate Title>`", "### Option B: `Second`")
+        text = text.replace("### Option C: `<Short Candidate Title>`", "### Option C: `Third`")
         if "### Option A:" not in text:
-            # add options in Section 4 if missing
             marker = "## 4. Scope Candidates"
             if marker in text:
                 insert = (
@@ -136,35 +174,98 @@ class LoopsTestCase(unittest.TestCase):
                     "### Option B: `Second`\n- desc\n"
                 )
                 text = text.replace(marker, marker + insert, 1)
-        text = text + "\n<!-- filled by test worker -->\n"
+        # C3 check: Recommended Option must name an existing option.
+        text = text.replace(
+            "- **Recommended Option:** `PENDING`",
+            "- **Recommended Option:** `Option A`",
+            1,
+        )
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("01_sinais.md", text)
 
     def fill_prototype_log(self):
         text = self._seeded_template("02_prototype_log.md")
-        text = text + "\n<!-- filled by test worker -->\n"
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("02_prototype_log.md", text)
-        # also create a prototype file in the sandbox
-        proto = self.target / ".loops" / "prototypes" / "loop_01"
+        loop = load_state(self.target)["loop"]
+        proto = self.target / ".loops" / "prototypes" / f"loop_{loop:02d}"
         proto.mkdir(parents=True, exist_ok=True)
         (proto / "variant_a.txt").write_text("prototype content", encoding="utf-8")
 
     def fill_intent(self):
         text = self._seeded_template("03_intent.md")
-        text = text + "\n<!-- filled by test worker -->\n"
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("03_intent.md", text)
 
     def fill_spec(self):
         text = self._seeded_template("04_spec.md")
-        text = text + "\n<!-- filled by test worker -->\n"
+        # Replace Section 3 (Acceptance Criteria) with real rows that pass B3 lint:
+        # methods UNIT_TEST/GATE_CMD/DIFF_AUDIT, Target Bolt Bolt 01/02/All Bolts,
+        # no subjective words, no placeholders.
+        sec3_old_start = text.find("## 3. Binary Acceptance Criteria")
+        sec3_old_end = text.find("## 4. Bolt Execution Plan")
+        sec3 = (
+            "## 3. Binary Acceptance Criteria (`AC-*`)\n"
+            "<!-- Every criterion must be objectively verifiable as PASS or FAIL. -->\n\n"
+            "| ID | Requirement Statement | Verification Method | Target Bolt |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `AC-01` | Core module initializes and exits with code `0`. | `UNIT_TEST` | `Bolt 01` |\n"
+            "| `AC-02` | Lint command exits with code `0`. | `GATE_CMD` | `Bolt 01` |\n"
+            "| `AC-03` | Feature module initializes and exits with code `0`. | `UNIT_TEST` | `Bolt 02` |\n"
+            "| `AC-04` | No items from 03_intent.md Section 3 appear in git diff. | `DIFF_AUDIT` | `All Bolts` |\n\n"
+        )
+        text = text[:sec3_old_start] + sec3 + text[sec3_old_end:]
+        # Replace Section 4 (Bolt Execution Plan) with real allowed-file lists.
+        sec4_old_start = text.find("## 4. Bolt Execution Plan")
+        sec4_old_end = text.find("## 5. Dependency & Gate Enforcement Rules")
+        sec4 = (
+            "## 4. Bolt Execution Plan (Incremental Production Slices)\n"
+            "<!-- Each Bolt must be small enough to implement, gate-check, and blind-review in a single worker pass. -->\n\n"
+            "### `Bolt 01`: `Foundation & Core Logic`\n"
+            "- **Objective:** Build the core module.\n"
+            "- **Files Allowed to Create/Modify:**\n"
+            "  - `src/app.py`\n"
+            "- **Required Tests:** Unit test for app module.\n"
+            "- **Acceptance Criteria Satisfied:** `AC-01`, `AC-02`\n\n"
+            "### `Bolt 02`: `Feature module`\n"
+            "- **Objective:** Build the feature module.\n"
+            "- **Files Allowed to Create/Modify:**\n"
+            "  - `src/feature/`\n"
+            "- **Required Tests:** Unit test for feature module.\n"
+            "- **Acceptance Criteria Satisfied:** `AC-03`, `AC-04`\n\n"
+        )
+        text = text[:sec4_old_start] + sec4 + text[sec4_old_end:]
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("04_spec.md", text)
 
     def fill_bolt(self, bolt=1):
-        # create from .loops/templates/bolt_template.md + a modification
         text = self._bolt_template(bolt)
-        text = text + "\n<!-- filled by test worker -->\n"
+        text = text + "\n" + self._marker() + "\n"
         bp = self.target / ".loops" / "artifacts" / "bolts" / f"bolt_{bolt:02d}.md"
         bp.parent.mkdir(parents=True, exist_ok=True)
         bp.write_text(text, encoding="utf-8")
+        # Simulate the builder writing only the allowed source files for this bolt.
+        self.write_builder_files(bolt)
+
+    def write_builder_files(self, bolt=1):
+        """Write only the allowed source files for the given bolt."""
+        if bolt == 1:
+            (self.target / "src").mkdir(parents=True, exist_ok=True)
+            (self.target / "src" / "app.py").write_text("# app module\n", encoding="utf-8")
+        elif bolt == 2:
+            (self.target / "src" / "feature").mkdir(parents=True, exist_ok=True)
+            (self.target / "src" / "feature" / "__init__.py").write_text("# feature\n", encoding="utf-8")
+
+    def commit_all(self, msg="build"):
+        """Commit all changes so the next bolt's scope check only sees new work."""
+        subprocess.run(
+            ["git", "-c", "user.name=T", "-c", "user.email=t@e", "add", "-A"],
+            cwd=self.target, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", msg],
+            cwd=self.target, capture_output=True,
+        )
 
     def fill_review(self, status="APPROVED"):
         # 06 needs the STATUS line on line 1; start from template then prepend
@@ -176,17 +277,17 @@ class LoopsTestCase(unittest.TestCase):
 
     def fill_release(self):
         text = self._seeded_template("07_release.md")
-        text = text + "\n<!-- filled by test worker -->\n"
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("07_release.md", text)
 
     def fill_medicoes(self):
         text = self._seeded_template("08_medicoes.md")
-        text = text + "\n<!-- filled by test worker -->\n"
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("08_medicoes.md", text)
 
     def fill_next_loop(self):
         text = self._seeded_template("09_next_loop.md")
-        text = text + "\n<!-- filled by test worker -->\n"
+        text = text + "\n" + self._marker() + "\n"
         self.write_artifact("09_next_loop.md", text)
 
     # --- helpers to drive the happy path ----------------------------------
@@ -352,6 +453,8 @@ class TestLoopsFlow(LoopsTestCase):
         self.must("gate")
         self.fill_review("APPROVED")
         self.must("advance")  # -> BOLT_CHECK
+        # commit bolt 1's work so bolt 2's scope check only sees new work
+        self.commit_all("bolt1")
         # next-bolt
         self.must("next-bolt")
         state = load_state(self.target)
@@ -470,6 +573,143 @@ class TestLoopsFlow(LoopsTestCase):
             "WAIT_HUMAN: Fill .loops/artifacts/00_seed.md and run 'seed'",
             f"expected WAIT_HUMAN line, got: {first_line!r}",
         )
+
+    def test_full_second_loop_archives(self):
+        # complete loop 1
+        self.goto_build()
+        self.must("gate")
+        self.fill_review("APPROVED")
+        self.must("advance")
+        self.commit_all("bolt1")
+        self.must("finish-build")
+        self.fill_release()
+        self.must("advance")
+        self.must("confirm-deploy", "--tag", "v1")
+        self.fill_medicoes()
+        self.fill_next_loop()
+        self.must("advance")
+        self.must("close-loop", "--next")
+        self.assertTrue((self.target / ".loops" / "history" / "loop_01" / "04_spec.md").exists())
+        # complete loop 2 as well (helpers write loop_01 paths in prototypes; the
+        # artifact templates are re-seeded for loop 2 so text fills still apply)
+        self.fill_seed()
+        self.must("seed")
+        self.fill_sinais()
+        self.must("advance")
+        self.must("choose", "--option", "A")
+        self.fill_prototype_log()
+        self.must("advance")
+        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.fill_intent()
+        self.fill_spec()
+        self.must("advance")
+        self.must("approve-spec")
+        self.fill_bolt(1)
+        self.must("advance")
+        self.must("gate")
+        self.fill_review("APPROVED")
+        self.must("advance")
+        self.commit_all("loop2-bolt1")
+        self.must("finish-build")
+        self.fill_release()
+        self.must("advance")
+        self.must("confirm-deploy", "--tag", "v2")
+        self.fill_medicoes()
+        self.fill_next_loop()
+        self.must("advance")
+        self.must("close-loop")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "DONE")
+        self.assertTrue(
+            (self.target / ".loops" / "history" / "loop_02" / "04_spec.md").exists(),
+            "history/loop_02/ must exist after the second close-loop",
+        )
+        r = self.run_cmd("next")
+        self.assertIn("DONE", r.stdout)
+
+    def test_next_json_at_wait_human_stages(self):
+        def check_json(r, stage_name):
+            self.assertEqual(r.returncode, 0, f"{stage_name}: next --json failed: {r.stderr}")
+            payload = json.loads(r.stdout)
+            self.assertEqual(payload["directive"], "WAIT_HUMAN", f"{stage_name}: {payload['directive']}")
+            q = payload["question"]
+            self.assertIsNotNone(q, f"{stage_name}: no question")
+            opts = q["options"]
+            self.assertGreaterEqual(len(opts), 1, f"{stage_name}: no options")
+            self.assertLessEqual(len(opts), 4, f"{stage_name}: >4 options")
+            recs = [o for o in opts if o["recommended"]]
+            self.assertEqual(len(recs), 1, f"{stage_name}: exactly one recommended, got {len(recs)}")
+            self.assertTrue(opts[0]["recommended"], f"{stage_name}: recommended must be first")
+            for o in opts:
+                if o["command"]:
+                    self.assertIn("{approver}", o["command"], f"{stage_name}: command lacks approver placeholder")
+            return payload
+
+        # SEED
+        r = self.run_cmd("next", "--json")
+        check_json(r, "SEED")
+        # CHOOSE_SCOPE
+        self.fill_seed()
+        self.must("seed")
+        self.fill_sinais()
+        self.must("advance")
+        r = self.run_cmd("next", "--json")
+        check_json(r, "CHOOSE_SCOPE")
+        # PROTO_CHECK
+        self.must("choose", "--option", "A")
+        self.fill_prototype_log()
+        self.must("advance")
+        r = self.run_cmd("next", "--json")
+        check_json(r, "PROTO_CHECK")
+        # SPEC_APPROVAL
+        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.fill_intent()
+        self.fill_spec()
+        self.must("advance")
+        r = self.run_cmd("next", "--json")
+        check_json(r, "SPEC_APPROVAL")
+        # BOLT_CHECK
+        self.must("approve-spec")
+        self.fill_bolt(1)
+        self.must("advance")
+        self.must("gate")
+        self.fill_review("APPROVED")
+        self.must("advance")
+        r = self.run_cmd("next", "--json")
+        check_json(r, "BOLT_CHECK")
+        # DEPLOY_CONFIRM
+        self.commit_all("b1")
+        self.must("finish-build")
+        self.fill_release()
+        self.must("advance")
+        r = self.run_cmd("next", "--json")
+        check_json(r, "DEPLOY_CONFIRM")
+        # CLOSE_LOOP
+        self.must("confirm-deploy", "--tag", "v1")
+        self.fill_medicoes()
+        self.fill_next_loop()
+        self.must("advance")
+        r = self.run_cmd("next", "--json")
+        check_json(r, "CLOSE_LOOP")
+
+    def test_next_json_dispatch(self):
+        # SCAN: DISPATCH_WORKER with role and profile
+        self.fill_seed()
+        self.must("seed")
+        r = self.run_cmd("next", "--json")
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["directive"], "DISPATCH_WORKER")
+        self.assertEqual(payload["role"], "scanner")
+        self.assertEqual(payload["subagent_profile"], "loops-scanner")
+        self.assertIn("DISPATCH_WORKER [SCAN]", payload["prompt"])
+
+    def test_next_json_run_local(self):
+        # GATE with configured gates: RUN_LOCAL
+        self.goto_build()
+        r = self.run_cmd("next", "--json")
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["directive"], "RUN_LOCAL")
+        self.assertIn("gate", payload["command"])
 
 
 if __name__ == "__main__":

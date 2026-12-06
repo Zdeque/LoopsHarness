@@ -67,4 +67,5 @@ git revert <release_commit_sha>
 - **Release Tag / Commit SHA:** `PENDING`
 - **Live URL / Artifact Location:** `PENDING`
 - **Human Notes:** 
+- **Approved By:** `PENDING`
 - **Confirmed At:** `PENDING`

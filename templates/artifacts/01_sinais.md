@@ -63,6 +63,10 @@
 - **Prototype Effort:** `Low` / `Medium` / `High`
 - **Primary Unknown to Test in Prototype:** 
 
+### Scanner Recommendation
+- **Recommended Option:** `PENDING` <!-- Must name one option above, e.g. `Option B` -->
+- **Recommendation Reason:** 
+
 ---
 
 ## 5. Human Scope Decision (Required to Unlock `PROTOTYPE`)
@@ -71,4 +75,16 @@
 - **Selected Option:** `PENDING`
 - **Discarded Options (Out of Scope for This Loop):** 
 - **Human Steering Notes:** 
+- **Approved By:** `PENDING`
 - **Approved At:** `PENDING`
+
+---
+
+## 6. Open Questions & Assumptions (Max 5 Questions)
+<!-- Only questions the scanner could not answer from the seed, the repository or public sources, and only about irreversible, business, scope, compliance, cost or naming choices. Leave the list empty when there are none. -->
+
+### Open Questions for Human
+1. 
+
+### Assumptions Made by `scanner`
+- 

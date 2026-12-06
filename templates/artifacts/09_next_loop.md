@@ -45,6 +45,10 @@
 - **Expected Impact:** `High` / `Medium` / `Low`
 - **Estimated Scope:** `Small (1 Bolt)`
 
+### Analyst Recommendation
+- **Recommended Candidate:** `PENDING` <!-- `Candidate A` | `Candidate B` | `Candidate C` -->
+- **Recommendation Reason:** 
+
 ---
 
 ## 3. Pre-Archive Hygiene Checklist
@@ -63,4 +67,5 @@
 - **Selected Candidate for `loop_02`:** `NONE` <!-- NONE | Candidate A | Candidate B | Candidate C -->
 - **Archive Path:** `.loops/history/loop_01/`
 - **Human Notes for Next `00_seed.md`:** 
+- **Approved By:** `PENDING`
 - **Closed At:** `PENDING`

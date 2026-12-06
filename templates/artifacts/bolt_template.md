@@ -67,4 +67,5 @@
 
 - **Decision:** `PENDING` <!-- PENDING | NEXT_BOLT | STEER | FINISH_BUILD -->
 - **Human Steering Notes:** 
+- **Approved By:** `PENDING`
 - **Recorded At:** `PENDING`

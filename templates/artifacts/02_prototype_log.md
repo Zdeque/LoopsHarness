@@ -43,6 +43,9 @@
 - **Observed Strengths:** 
 - **Observed Friction / Failure Modes:** 
 
+### Prototyper Recommendation
+- **Recommended Variant:** `PENDING` <!-- e.g. `Variant B` -->
+
 ---
 
 ## 3. Iteration History (`refine` / `pivot` Log)
@@ -70,4 +73,5 @@
 - **Decision:** `PENDING` <!-- PENDING | REFINE | PIVOT | LOCKED -->
 - **Winning Variant:** `PENDING` <!-- e.g., Variant B -->
 - **Human Steering Notes:** 
+- **Approved By:** `PENDING`
 - **Locked At:** `PENDING`

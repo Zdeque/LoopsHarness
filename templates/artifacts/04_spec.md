@@ -95,4 +95,5 @@ status            | enum     | yes      | draft | published
 - **Decision:** `PENDING` <!-- PENDING | FROZEN -->
 - **Spec SHA-256 Digest:** `PENDING`
 - **Human Notes:** 
+- **Approved By:** `PENDING`
 - **Frozen At:** `PENDING`

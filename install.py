@@ -72,6 +72,11 @@ def refresh_tooling(target):
     bolt_tpl_dest = target / ".loops" / "templates" / "bolt_template.md"
     copy_file(ARTIFACT_TEMPLATES / "bolt_template.md", bolt_tpl_dest, overwrite=True)
 
+    # style_guide.md -> .loops/templates/style_guide.md (always refreshed)
+    style_src = TEMPLATES_DIR / "style_guide.md"
+    if style_src.exists():
+        copy_file(style_src, target / ".loops" / "templates" / "style_guide.md", overwrite=True)
+
 
 def write_config(target, force):
     """Write config.json from DEFAULT_CONFIG, only when missing or --force."""

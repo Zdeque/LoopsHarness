@@ -70,4 +70,16 @@
 
 - **Decision:** `PENDING` <!-- PENDING | APPROVED -->
 - **Human Notes:** 
+- **Approved By:** `PENDING`
 - **Approved At:** `PENDING`
+
+---
+
+## 7. Assumptions & Open Questions (Max 5 Questions)
+<!-- Every choice the specifier made without explicit human input, plus questions it could not resolve. Approving this document approves these assumptions. -->
+
+### Assumptions Made by `specifier`
+- 
+
+### Open Questions for Human
+1. 
