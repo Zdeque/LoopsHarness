@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""LOOPS guard hook for Devin CLI/Desktop (experimental, defense-in-depth).
+"""LOOPS guard hook for Devin CLI/Desktop and Claude Code (experimental).
 
 Standard-library only. Reads the hook payload as JSON on stdin. Usage:
 
-    python devin_guard.py record       # PostToolUse ask_user_question
-    python devin_guard.py exec-guard   # PreToolUse exec
-    python devin_guard.py write-guard  # PreToolUse edit|write|apply_patch
+    python devin_guard.py record       # PostToolUse ask_user_question / AskUserQuestion
+    python devin_guard.py exec-guard   # PreToolUse exec / Bash
+    python devin_guard.py write-guard  # PreToolUse edit|write|apply_patch / Write|Edit|MultiEdit
 
 Exit 0 allows the call; exit 2 blocks it, with the reason on stderr.
 The guard never blocks when it cannot understand the payload — the CLI's own
@@ -15,6 +15,7 @@ approver validation is the primary enforcement; this hook is a second line.
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -22,6 +23,26 @@ HUMAN_COMMANDS = (
     "seed", "choose", "proto", "approve-spec", "next-bolt", "steer",
     "finish-build", "confirm-deploy", "reset-breaker", "close-loop", "rework",
     "core",
+)
+
+# Inline-code indicators that a script intends to write, not read.
+PY_WRITE_INDICATORS = (
+    "'w'", '"w"', "'a'", '"a"', "'wb'", '"wb"', "'ab'", '"ab"',
+    "write_text", "write_bytes", "shutil.copy", "shutil.copytree",
+    "shutil.move", "os.replace", "os.rename", "os.remove", "os.unlink",
+    "unlink", "rmtree", "truncate",
+)
+
+# Release verbs the publisher must never run — the human deploys.
+RELEASE_PATTERNS = (
+    (re.compile(r"(?:^|[\s;&|(])git\s+push(?:\s|$)"), "git push"),
+    (re.compile(r"(?:^|[\s;&|(])gh\s+pr\s+merge(?:\s|$)"), "gh pr merge"),
+    (re.compile(r"(?:^|[\s;&|(])gh\s+release\s+create(?:\s|$)"), "gh release create"),
+    (re.compile(r"(?:^|[\s;&|(])npm\s+publish(?:\s|$)"), "npm publish"),
+    (re.compile(r"(?:^|[\s;&|(])twine\s+upload(?:\s|$)"), "twine upload"),
+    (re.compile(r"(?:^|[\s;&|(])cargo\s+publish(?:\s|$)"), "cargo publish"),
+    (re.compile(r"(?:^|[\s;&|(])docker\s+push(?:\s|$)"), "docker push"),
+    (re.compile(r"(?:^|[\s;&|(])poetry\s+publish(?:\s|$)"), "poetry publish"),
 )
 
 
@@ -62,6 +83,16 @@ def spec_is_frozen(ws):
         return False
 
 
+def state_stage(ws):
+    """Current stage, or "" when state.json is missing/unreadable/malformed."""
+    try:
+        state = json.loads((ws / "state.json").read_text(encoding="utf-8"))
+        stage = state.get("stage") if isinstance(state, dict) else None
+        return stage if isinstance(stage, str) else ""
+    except Exception:
+        return ""
+
+
 def worker_mode():
     """True in an isolated worker sub-session (LOOPS_MODE=worker)."""
     return os.environ.get("LOOPS_MODE") == "worker"
@@ -80,8 +111,11 @@ def protected_path_reason(path_str, ws):
         return "state.json is owned by the loops.py CLI; never edit it directly"
     if rel == "audit.log":
         return "audit.log is tamper-evident and owned by the loops.py CLI"
-    if rel.startswith("history/"):
+    if rel == "history" or rel.startswith("history/"):
         return "history/ is immutable archive; never modify it"
+    if rel == ".sealed" or rel.startswith(".sealed/"):
+        return ("sealed artifacts are hidden from review on purpose; "
+                ".loops/.sealed/ is off limits in every mode")
     # The core is the human's innermost ring. In the main human-steered
     # session the orchestrator may draft it from the user's answers (that is
     # the designed exception); workers never touch it.
@@ -114,9 +148,143 @@ def cmd_record(payload):
     sys.exit(0)
 
 
+def consume_approval(record):
+    """Burn a single-use approval token; tolerant of races and permissions."""
+    try:
+        record.unlink()
+    except OSError:
+        pass
+
+
 def _extract_command(payload):
     ti = payload.get("tool_input") or {}
-    return ti.get("command") or ""
+    if not isinstance(ti, dict):
+        return ""
+    command = ti.get("command") or ""
+    return command if isinstance(command, str) else ""
+
+
+def _shell_chunks(command):
+    """Split on &&, ||, ;, | and newlines — but never inside quotes."""
+    chunks, current, quote, i = [], [], "", 0
+    while i < len(command):
+        ch = command[i]
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+            current.append(ch)
+        elif command[i:i + 2] in ("&&", "||"):
+            chunks.append("".join(current))
+            current = []
+            i += 1
+        elif ch in ";|\n":
+            chunks.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+        i += 1
+    chunks.append("".join(current))
+    return chunks
+
+
+def _split_segments(command):
+    """Split a shell line into simple-command argument lists, best effort."""
+    segments = []
+    for chunk in _shell_chunks(command):
+        try:
+            argv = shlex.split(chunk, comments=False)
+        except ValueError:
+            argv = chunk.split()
+        if argv:
+            segments.append(argv)
+    return segments
+
+
+def _positional(argv):
+    return [a for a in argv if not a.startswith("-")]
+
+
+def _tee_targets_protected(argv, ws):
+    """tee writes to every positional argument (skipping -a/-i and friends)."""
+    return _any_protected(_positional(argv), ws)
+
+
+def _is_loops_root(path):
+    """True when path names the .loops directory itself, not something inside it."""
+    return path.replace("\\", "/").rstrip("/").endswith(".loops")
+
+
+def _cp_targets_loops_root(argv):
+    """cp/mv whose destination is the .loops directory itself."""
+    positional = _positional(argv)
+    return len(positional) >= 2 and _is_loops_root(positional[-1])
+
+
+def _cp_targets_protected(argv, ws):
+    """cp/mv write to their destination: last positional, or mv -t DIR."""
+    for idx, arg in enumerate(argv[1:], start=1):
+        if arg in ("-t", "--target-directory"):
+            if idx + 1 < len(argv):
+                return protected_path_reason(argv[idx + 1], ws)
+        elif arg.startswith("--target-directory="):
+            return protected_path_reason(arg.split("=", 1)[1], ws)
+    positional = _positional(argv)
+    if len(positional) < 2:
+        return None
+    return protected_path_reason(positional[-1], ws)
+
+
+def _delete_targets_protected(argv, ws):
+    """rm deletes every positional argument."""
+    return _any_protected(_positional(argv), ws)
+
+
+def _any_protected(paths, ws):
+    for path in paths:
+        reason = protected_path_reason(path, ws)
+        if reason:
+            return reason
+    return None
+
+
+def _sed_targets_protected(argv, ws):
+    """sed -i writes to every positional argument after the script (and -e/-f)."""
+    targets = []
+    skip = False
+    for arg in argv[1:]:
+        if skip:
+            skip = False
+            continue
+        if arg in ("-e", "-f", "-l"):
+            skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        targets.append(arg)
+    return _any_protected(targets[1:], ws)  # targets[0] is the sed script
+
+
+def _inline_code_targets_protected(code, ws):
+    """Conservative: a protected path literal AND a write indicator, or nothing."""
+    if not any(indicator in code for indicator in PY_WRITE_INDICATORS):
+        return None
+    for m in re.finditer(r"""['"]([^'"\n]+)['"]""", code):
+        reason = protected_path_reason(m.group(1), ws)
+        if reason:
+            return reason
+    return None
+
+
+def _sealed_read_targets_protected(command, ws):
+    """Any path token reaching into .loops/.sealed/ — reading it is blocked too."""
+    for token in re.findall(r"[^\s;&|'\"()<>=]+", command):
+        reason = protected_path_reason(token, ws)
+        if reason and "sealed" in reason:
+            return reason
+    return None
 
 
 def _exec_targets_protected(command, ws):
@@ -125,6 +293,47 @@ def _exec_targets_protected(command, ws):
         reason = protected_path_reason(m.group(1), ws)
         if reason:
             return reason
+    reason = _sealed_read_targets_protected(command, ws)
+    if reason:
+        return reason
+    for argv in _split_segments(command):
+        name = os.path.basename(argv[0])
+        if name in ("rm", "rmdir") and any(_is_loops_root(a) for a in _positional(argv)):
+            return "the .loops directory is owned by the loops.py CLI; never delete it"
+        if name in ("cp", "mv") and _cp_targets_loops_root(argv):
+            return "the .loops directory is owned by the loops.py CLI; never replace it"
+        if name in ("cp", "mv"):
+            reason = _cp_targets_protected(argv, ws)
+        elif name == "rm":
+            reason = _delete_targets_protected(argv, ws)
+        elif name == "tee":
+            reason = _tee_targets_protected(argv, ws)
+        elif name == "sed" and any(a.startswith("-i") for a in argv[1:]):
+            reason = _sed_targets_protected(argv, ws)
+        elif re.fullmatch(r"python[0-9.]*", name):
+            reason = None
+            for idx, arg in enumerate(argv[:-1]):
+                if arg == "-c":
+                    reason = _inline_code_targets_protected(argv[idx + 1], ws)
+                    break
+        else:
+            reason = None
+        if reason:
+            return reason
+    return None
+
+
+def _unquoted(command):
+    """Drop quoted spans so verbs inside commit messages/prose do not match."""
+    return re.sub(r"'[^']*'|\"[^\"]*\"", " ", command)
+
+
+def _release_command(command):
+    """Name of a destructive release verb in command, or None."""
+    flat = _unquoted(command)
+    for pattern, label in RELEASE_PATTERNS:
+        if pattern.search(flat):
+            return label
     return None
 
 
@@ -141,7 +350,17 @@ def cmd_exec_guard(payload):
     if reason:
         block(reason)
 
-    # 2. human-only loops.py commands need an approval record for this turn
+    # 2. release verbs belong to the human once the loop reaches PUBLISH
+    if state_stage(ws) == "PUBLISH":
+        release = _release_command(command)
+        if release:
+            block(
+                f"'{release}' is the human's step: at PUBLISH the publisher prepares "
+                "the release runbook (07_release.md) and the human deploys. Show the "
+                "runbook and ask the user (ask_user_question) instead of deploying."
+            )
+
+    # 3. human-only loops.py commands need an approval record for this turn
     if "loops.py" not in command:
         sys.exit(0)
     invoked = [t for t in HUMAN_COMMANDS if re.search(r"(?:^|\s)" + re.escape(t) + r"(?:\s|$)", command)]
@@ -151,6 +370,7 @@ def cmd_exec_guard(payload):
     prompt_id = payload.get("prompt_id", "")
     record = approval_path(ws, session_id, prompt_id) if session_id and prompt_id else None
     if record is not None and record.exists():
+        consume_approval(record)  # single use: one approval, one command
         sys.exit(0)  # the user was asked this turn
     if "--approved-by" not in command:
         block(
@@ -164,17 +384,34 @@ def cmd_exec_guard(payload):
     )
 
 
+def _write_targets(payload):
+    """Every path a write-ish tool would touch, across platforms."""
+    ti = payload.get("tool_input") or {}
+    if not isinstance(ti, dict):
+        return []
+    targets = []
+    for key in ("file_path", "path", "notebook_path"):
+        value = ti.get(key)
+        if isinstance(value, str) and value:
+            targets.append(value)
+    edits = ti.get("edits")
+    if isinstance(edits, list):
+        for edit in edits:
+            if isinstance(edit, dict):
+                value = edit.get("file_path") or edit.get("path")
+                if isinstance(value, str) and value:
+                    targets.append(value)
+    return targets
+
+
 def cmd_write_guard(payload):
     ws = find_workspace()
     if ws is None:
         sys.exit(0)
-    ti = payload.get("tool_input") or {}
-    path_str = ti.get("file_path") or ti.get("path") or ti.get("notebook_path") or ""
-    if not path_str:
-        sys.exit(0)
-    reason = protected_path_reason(str(path_str), ws)
-    if reason:
-        block(reason)
+    for path_str in _write_targets(payload):
+        reason = protected_path_reason(path_str, ws)
+        if reason:
+            block(reason)
     sys.exit(0)
 
 
@@ -182,13 +419,20 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(0)
     payload = load_payload()
+    if not isinstance(payload, dict):
+        sys.exit(0)
     mode = sys.argv[1]
-    if mode == "record":
-        cmd_record(payload)
-    elif mode == "exec-guard":
-        cmd_exec_guard(payload)
-    elif mode == "write-guard":
-        cmd_write_guard(payload)
+    try:
+        if mode == "record":
+            cmd_record(payload)
+        elif mode == "exec-guard":
+            cmd_exec_guard(payload)
+        elif mode == "write-guard":
+            cmd_write_guard(payload)
+    except SystemExit:
+        raise
+    except Exception:
+        sys.exit(0)  # a crashing guard breaks every tool call; fail open
     sys.exit(0)
 
 
