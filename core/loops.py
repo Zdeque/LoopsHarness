@@ -471,15 +471,15 @@ def lint_metrics(text):
 def seed_missing_fields(text):
     """C4: return list of missing required field labels from 00_seed.md.
 
-    Required: 'Core Problem / Goal' (§1), 'Primary User' (§2),
-    'Observable Outcome' (§6). A value that is just a parenthetical '( ... )'
+    Required: 'Core Problem / Goal' (§2), 'Primary User' (§3),
+    'Observable Outcome' (§7). A value that is just a parenthetical '( ... )'
     hint counts as empty.
     """
     missing = []
     required = [
-        ("Core Problem / Goal", "Core Problem / Goal (§1)"),
-        ("Primary User", "Primary User (§2)"),
-        ("Observable Outcome", "Observable Outcome (§6)"),
+        ("Core Problem / Goal", "Core Problem / Goal (§2)"),
+        ("Primary User", "Primary User (§3)"),
+        ("Observable Outcome", "Observable Outcome (§7)"),
     ]
     for label, display in required:
         # find the line with this label
