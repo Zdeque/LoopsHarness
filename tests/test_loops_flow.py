@@ -3,7 +3,10 @@
 Uses only Python standard-library modules; subprocesses drive the installed harness.
 """
 
+import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -927,6 +930,396 @@ class TestLoopsFlow(LoopsTestCase):
         payload = json.loads(r.stdout)
         self.assertEqual(payload["directive"], "RUN_LOCAL")
         self.assertIn("gate", payload["command"])
+
+
+VALID_DIRECTIVES = {"WAIT_HUMAN", "DISPATCH_WORKER", "RUN_LOCAL", "CIRCUIT_BREAKER", "DONE"}
+
+
+class TestChainedDirectives(LoopsTestCase):
+    """Every mutating command returns the next directive in the same call.
+
+    The payload must agree with the saved state, so the orchestrator can act on
+    it without a second round-trip to `next`.
+    """
+
+    def split_chained(self, r, label):
+        """Split '<confirmation>\\n\\n<json>' into (confirmation, payload)."""
+        idx = r.stdout.find("\n{")
+        self.assertGreater(idx, 0, f"{label}: no chained JSON payload in stdout:\n{r.stdout}")
+        head = r.stdout[:idx].rstrip("\n")
+        payload = json.loads(r.stdout[idx + 1:])
+        self.assertIsInstance(payload, dict, f"{label}: payload must be a JSON object")
+        return head, payload
+
+    def assert_chained(self, r, label, directive=None):
+        """The payload must be a valid directive matching the saved state."""
+        head, payload = self.split_chained(r, label)
+        state = load_state(self.target)
+        self.assertEqual(
+            payload["stage"], state["stage"],
+            f"{label}: payload stage {payload['stage']} != state stage {state['stage']}",
+        )
+        self.assertIn(payload["directive"], VALID_DIRECTIVES, f"{label}: {payload['directive']}")
+        if directive is not None:
+            self.assertEqual(payload["directive"], directive, f"{label}: {payload['directive']}")
+        self.assertTrue(head, f"{label}: the confirmation line must be preserved")
+        return head, payload
+
+    def assert_text_chained(self, r, label):
+        """Text mode: the confirmation line survives and the next step is printed."""
+        lines = r.stdout.rstrip("\n").split("\n")
+        self.assertTrue(lines[0], f"{label}: confirmation line missing:\n{r.stdout}")
+        self.assertFalse(r.stdout.lstrip().startswith("{"), f"{label}: text mode printed JSON:\n{r.stdout}")
+        next_lines = [ln for ln in lines if ln.startswith("Next: ")]
+        self.assertEqual(len(next_lines), 1, f"{label}: expected one 'Next:' line:\n{r.stdout}")
+        return lines[0], next_lines[0]
+
+    def test_seed_chains_scan_dispatch(self):
+        self.fill_seed()
+        r = self.must("seed", "--json")
+        head, payload = self.assert_chained(r, "seed", "DISPATCH_WORKER")
+        self.assertEqual(head, "SEED -> SCAN")
+        self.assertEqual(payload["stage"], "SCAN")
+        self.assertEqual(payload["role"], "scanner")
+        self.assertIn("DISPATCH_WORKER [SCAN]", payload["prompt"])
+
+    def test_advance_chains_wait_human_at_every_stage(self):
+        self.fill_seed()
+        self.must("seed")
+        # SCAN -> CHOOSE_SCOPE
+        self.fill_sinais()
+        head, payload = self.assert_chained(self.must("advance", "--json"), "advance/SCAN", "WAIT_HUMAN")
+        self.assertEqual(head, "SCAN -> CHOOSE_SCOPE")
+        # PROTOTYPE -> PROTO_CHECK
+        self.must("choose", "--option", "A")
+        self.fill_prototype_log()
+        self.assert_chained(self.must("advance", "--json"), "advance/PROTOTYPE", "WAIT_HUMAN")
+        # SPEC -> SPEC_APPROVAL
+        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.fill_intent()
+        self.fill_spec()
+        self.assert_chained(self.must("advance", "--json"), "advance/SPEC", "WAIT_HUMAN")
+        # BUILD -> GATE is a local run, not a worker
+        self.must("approve-spec")
+        self.fill_bolt(1)
+        self.assert_chained(self.must("advance", "--json"), "advance/BUILD", "RUN_LOCAL")
+        # REVIEW -> BOLT_CHECK
+        self.must("gate")
+        self.fill_review("APPROVED")
+        self.assert_chained(self.must("advance", "--json"), "advance/REVIEW", "WAIT_HUMAN")
+
+    def test_choose_and_proto_chain_worker_dispatch(self):
+        self.fill_seed()
+        self.must("seed")
+        self.fill_sinais()
+        self.must("advance")
+        head, payload = self.assert_chained(
+            self.must("choose", "--option", "A", "--json"), "choose", "DISPATCH_WORKER")
+        self.assertEqual(head, "CHOOSE_SCOPE -> PROTOTYPE (Option A)")
+        self.assertEqual(payload["role"], "prototyper")
+        self.fill_prototype_log()
+        self.must("advance")
+        head, payload = self.assert_chained(
+            self.must("proto", "--action", "lock", "--variant", "Variant A", "--json"),
+            "proto lock", "DISPATCH_WORKER")
+        self.assertEqual(head, "PROTO_CHECK -> SPEC")
+        self.assertEqual(payload["role"], "specifier")
+
+    def test_approve_spec_chains_build_dispatch(self):
+        self.goto_build()
+        state = load_state(self.target)
+        state["stage"] = "SPEC_APPROVAL"
+        write_state(self.target, state)
+        head, payload = self.assert_chained(
+            self.must("approve-spec", "--json"), "approve-spec", "DISPATCH_WORKER")
+        self.assertTrue(head.startswith("SPEC_APPROVAL -> BUILD"))
+        self.assertEqual(payload["stage"], "BUILD")
+        self.assertEqual(payload["role"], "builder")
+
+    def test_build_stage_commands_chain(self):
+        """gate (pass), next-bolt and steer all chain the next directive."""
+        self.goto_build()
+        head, payload = self.assert_chained(self.must("gate", "--json"), "gate", "DISPATCH_WORKER")
+        self.assertEqual(head, "GATE -> REVIEW (PASS)")
+        self.assertEqual(payload["role"], "reviewer")
+        self.fill_review("APPROVED")
+        self.must("advance")
+        self.commit_all("bolt1")
+        head, payload = self.assert_chained(self.must("next-bolt", "--json"), "next-bolt", "DISPATCH_WORKER")
+        self.assertEqual(head, "BOLT_CHECK -> BUILD (bolt 2)")
+        self.assertEqual(payload["bolt"], 2)
+        self.assertEqual(payload["role"], "builder")
+        # steer is also a BUILD-stage command (from BOLT_CHECK)
+        state = load_state(self.target)
+        state["stage"] = "BOLT_CHECK"
+        write_state(self.target, state)
+        head, payload = self.assert_chained(self.must("steer", "--feedback", "x", "--json"), "steer")
+        self.assertEqual(head, "steer -> BUILD (human_feedback.md written)")
+        self.assertEqual(payload["stage"], "BUILD")
+
+    def test_tail_commands_chain(self):
+        """finish-build, rework, confirm-deploy, close-loop all chain."""
+        self.goto_build()
+        self.must("gate")
+        self.fill_review("APPROVED")
+        self.must("advance")
+        self.commit_all("bolt1")
+        self.assert_chained(self.must("finish-build", "--json"), "finish-build", "DISPATCH_WORKER")
+        self.fill_release()
+        self.must("advance")
+        head, payload = self.assert_chained(
+            self.must("rework", "--feedback", "thin release notes", "--json"), "rework", "DISPATCH_WORKER")
+        self.assertTrue(head.startswith("DEPLOY_CONFIRM -> PUBLISH (rework:"))
+        self.fill_release()
+        self.must("advance")
+        self.assert_chained(self.must("confirm-deploy", "--tag", "v1", "--json"),
+                            "confirm-deploy", "DISPATCH_WORKER")
+        self.fill_medicoes()
+        self.fill_next_loop()
+        self.must("advance")
+        head, payload = self.assert_chained(self.must("close-loop", "--json"), "close-loop", "DONE")
+        self.assertEqual(head, "CLOSE_LOOP -> DONE")
+
+    def test_close_loop_next_chains_seed_question(self):
+        self.goto_build()
+        self.must("gate")
+        self.fill_review("APPROVED")
+        self.must("advance")
+        self.commit_all("bolt1")
+        self.must("finish-build")
+        self.fill_release()
+        self.must("advance")
+        self.must("confirm-deploy", "--tag", "v1")
+        self.fill_medicoes()
+        self.fill_next_loop()
+        self.must("advance")
+        head, payload = self.assert_chained(
+            self.must("close-loop", "--next", "--json"), "close-loop --next", "WAIT_HUMAN")
+        self.assertEqual(head, "CLOSE_LOOP -> SEED (loop 2)")
+        self.assertEqual(payload["loop"], 2)
+        self.assertIsNotNone(payload["question"])
+
+    def test_reset_breaker_chains_build_dispatch(self):
+        cfg_path = self.target / ".loops" / "config.json"
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        py = shlex.quote(sys.executable)
+        cfg["max_retries"] = 0
+        cfg["gates"] = [{"name": "Lint", "cmd": f"{py} -c \"raise SystemExit(1)\""}]
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        self.goto_build()
+        # the first failure exceeds max_retries=0 and trips the breaker
+        self.run_cmd("gate")
+        state = load_state(self.target)
+        self.assertTrue(state["circuit_broken"], "breaker should be tripped")
+        head, payload = self.assert_chained(
+            self.must("reset-breaker", "--json"), "reset-breaker", "DISPATCH_WORKER")
+        self.assertEqual(head, "reset-breaker -> BUILD (last_error.txt kept)")
+        self.assertEqual(payload["stage"], "BUILD")
+
+    def test_text_mode_keeps_confirmation_and_shows_next_step(self):
+        self.fill_seed()
+        r = self.must("seed")
+        head, next_line = self.assert_text_chained(r, "seed")
+        self.assertEqual(head, "SEED -> SCAN")
+        self.assertEqual(next_line, "Next: DISPATCH_WORKER [SCAN] — role scanner")
+        # a WAIT_HUMAN next step names the recommended command
+        self.fill_sinais()
+        r = self.must("advance")
+        head, next_line = self.assert_text_chained(r, "advance")
+        self.assertEqual(head, "SCAN -> CHOOSE_SCOPE")
+        self.assertTrue(next_line.startswith("Next: WAIT_HUMAN — "), next_line)
+        self.assertIn("choose --option A", next_line)
+        # a RUN_LOCAL next step names the command to run
+        self.must("choose", "--option", "A")
+        self.fill_prototype_log()
+        self.must("advance")
+        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.fill_intent()
+        self.fill_spec()
+        self.must("advance")
+        self.must("approve-spec")
+        self.fill_bolt(1)
+        head, next_line = self.assert_text_chained(self.must("advance"), "advance/BUILD")
+        self.assertEqual(head, "BUILD -> GATE")
+        self.assertIn("gate", next_line)
+        self.assertTrue(next_line.startswith("Next: RUN_LOCAL — "), next_line)
+
+    def test_gate_failure_prints_no_chained_directive(self):
+        """A gate that cannot run (exit 4) must not chain anything."""
+        cfg_path = self.target / ".loops" / "config.json"
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["gates"] = [{"name": "Lint", "cmd": ""}]
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        self.goto_build()
+        for flags in (("--json",), ()):
+            r = self.run_cmd("gate", *flags)
+            self.assertEqual(r.returncode, 4, f"gate should exit 4: {r.stderr}")
+            self.assertEqual(r.stdout.strip(), "", f"gate failure must print no directive: {r.stdout!r}")
+        self.assertEqual(load_state(self.target)["stage"], "GATE")
+
+    def test_gate_failure_retry_prints_no_chained_directive(self):
+        """A gate that fails (exit 1) must not chain anything either."""
+        cfg_path = self.target / ".loops" / "config.json"
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        py = shlex.quote(sys.executable)
+        cfg["gates"] = [{"name": "Lint", "cmd": f"{py} -c \"raise SystemExit(1)\""}]
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        self.goto_build()
+        r = self.run_cmd("gate", "--json")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("{", r.stdout, f"failed gate must print no payload: {r.stdout!r}")
+        self.assertNotIn("Next:", r.stdout)
+        self.assertEqual(load_state(self.target)["stage"], "BUILD")
+
+    def test_next_json_prints_exactly_one_payload(self):
+        self.fill_seed()
+        self.must("seed")
+        r = self.must("next", "--json")
+        obj, end = json.JSONDecoder().raw_decode(r.stdout)
+        self.assertEqual(r.stdout[end:].strip(), "", f"next --json printed more than one payload: {r.stdout!r}")
+        self.assertEqual(obj["directive"], "DISPATCH_WORKER")
+
+    def test_core_check_output_unchanged(self):
+        self.write_valid_core()
+        r = self.must("core", "--check")
+        self.assertEqual(
+            r.stdout.strip(),
+            "core: valid — core.json complete, core.md matches the deterministic render",
+        )
+        # --json is accepted but a read-only check still chains nothing
+        r = self.must("core", "--check", "--json")
+        self.assertEqual(
+            r.stdout.strip(),
+            "core: valid — core.json complete, core.md matches the deterministic render",
+        )
+
+    def test_core_render_md_json_chains_seed_question(self):
+        self.write_valid_core()
+        # re-render with --json: the stamp mutates state files, so it chains
+        r = self.must("core", "--render-md", "--approved-by", "Test Human", "--json")
+        head, payload = self.assert_chained(r, "core --render-md")
+        self.assertTrue(head.startswith("core: core.json stamped"), head)
+        self.assertEqual(payload["stage"], "SEED")
+        self.assertEqual(payload["directive"], "WAIT_HUMAN")
+        # text mode keeps the historical one-line output: no chained summary
+        r = self.must("core", "--render-md", "--approved-by", "Test Human")
+        self.assertEqual(len(r.stdout.strip().split("\n")), 1, r.stdout)
+        self.assertNotIn("Next:", r.stdout)
+
+    def test_core_render_md_json_without_state_file_still_succeeds(self):
+        """A workspace with no state.json must not fail a successful render."""
+        self.write_valid_core()
+        (self.target / ".loops" / "state.json").unlink()
+        r = self.run_cmd("core", "--render-md", "--approved-by", "Test Human", "--json")
+        self.assertEqual(r.returncode, 0, f"render must still succeed:\n{r.stdout}\n{r.stderr}")
+        self.assertIn("core.md rendered", r.stdout)
+        self.assertNotIn("Next:", r.stdout)
+
+
+class TestChainedDirectiveTotality(unittest.TestCase):
+    """emit_chained must never turn a saved success into an error."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = loops_core.Workspace(str(Path(self.tmp.name) / "repo"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _broken(self, *a, **k):
+        raise RuntimeError("directive builder exploded")
+
+    def test_emit_chained_survives_builder_exception(self):
+        state = dict(loops_core.DEFAULT_STATE)
+        state["stage"] = "BUILD"
+        cfg = dict(loops_core.DEFAULT_CONFIG)
+        old_build = loops_core.build_next_json
+        old_args = loops_core._ARGS
+        try:
+            loops_core.build_next_json = self._broken
+            for json_mode in (False, True):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    loops_core._ARGS = argparse.Namespace(json=json_mode)
+                    loops_core.emit_chained(self.ws, state, cfg, "done")
+                self.assertEqual(buf.getvalue(), "", "a broken builder must print nothing")
+        finally:
+            loops_core.build_next_json = old_build
+            loops_core._ARGS = old_args
+
+    def test_emit_chained_survives_builder_exit(self):
+        """A builder that calls sys.exit must not kill an already-saved command."""
+        state = dict(loops_core.DEFAULT_STATE)
+        state["stage"] = "BUILD"
+        cfg = dict(loops_core.DEFAULT_CONFIG)
+        old_build = loops_core.build_next_json
+        old_args = loops_core._ARGS
+        try:
+            def _exit(*a, **k):
+                sys.exit(7)
+            loops_core.build_next_json = _exit
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                loops_core._ARGS = argparse.Namespace(json=True)
+                loops_core.emit_chained(self.ws, state, cfg, "done")
+            self.assertEqual(buf.getvalue(), "")
+        finally:
+            loops_core.build_next_json = old_build
+            loops_core._ARGS = old_args
+
+    def test_emit_chained_without_parsed_args_is_text(self):
+        """Called outside main() (no _ARGS), it degrades to text, never crashes."""
+        state = dict(loops_core.DEFAULT_STATE)
+        state["stage"] = "DONE"
+        cfg = dict(loops_core.DEFAULT_CONFIG)
+        old_args = loops_core._ARGS
+        try:
+            loops_core._ARGS = None
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                loops_core.emit_chained(self.ws, state, cfg, "done")
+            self.assertIn("Next: DONE", buf.getvalue())
+        finally:
+            loops_core._ARGS = old_args
+
+
+class TestChainedDirectiveTotalityInFlow(LoopsTestCase):
+    """The real command still succeeds when the directive path is broken."""
+
+    def test_seed_succeeds_with_broken_directive(self):
+        self.fill_seed()
+        # Run the installed copy's main() in-process with a broken builder, so
+        # the command itself has to survive the failure.
+        script = (
+            "import runpy, sys\n"
+            "import importlib.util\n"
+            f"spec = importlib.util.spec_from_file_location('loops_copy', r'{self.loops_py}')\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "def boom(*a, **k):\n"
+            "    raise RuntimeError('broken directive path')\n"
+            "mod.build_next_json = boom\n"
+            "mod.main(['seed', '--json'])\n"
+        )
+        env = dict(os.environ)
+        env.pop("LOOPS_MODE", None)
+        env["LOOPS_APPROVER"] = "Test Human"
+        r = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=self.target, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r.returncode, 0, f"seed must still succeed:\n{r.stdout}\n{r.stderr}")
+        self.assertIn("SEED -> SCAN", r.stdout)
+        self.assertEqual(load_state(self.target)["stage"], "SCAN")
 
 
 if __name__ == "__main__":

@@ -5,9 +5,11 @@ Standard-library only. No third-party imports.
 """
 
 import argparse
+import contextlib
 import datetime as _dt
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -80,6 +82,11 @@ EXIT_NOT_RUN = 4
 EXIT_APPROVAL = 5
 
 MASK = "<MASKED>"
+
+# The parsed CLI arguments of the running command (set by main()). emit_chained
+# reads `--json` from here so every mutating command chains the next directive
+# without threading a flag through thirteen signatures.
+_ARGS = None
 
 # Prose tropes that trigger a warning on `advance`. Hardcoded to match the
 # "Words and patterns" section of templates/style_guide.md; a unit test
@@ -2074,6 +2081,11 @@ def cmd_core(ws, args):
         os.replace(tmp_md, ws.core_md_path)
         audit(ws, "CORE_UPDATED", approved_by=approver)
         print(f"core: core.json stamped (approved_by={approver}, last_revised={today}); core.md rendered")
+        # The core render is the last human decision before SEED, so chain the
+        # directive — but only when asked for JSON: the text form of `core`
+        # keeps its exact one-line output contract.
+        if getattr(args, "json", False):
+            emit_chained(ws, None, cfg, "core rendered")
         return
 
     # bare `core` / `core --check`: read-only, allowed in worker mode
@@ -2524,6 +2536,67 @@ def cmd_next(ws, args):
     print(text)
 
 
+def _chained_summary(ws, state, cfg):
+    """One plain-language line naming what the next directive is.
+
+    Derived from build_next_json so the text summary can never disagree with
+    the JSON payload. Returns "" when there is nothing to summarize.
+    """
+    payload = build_next_json(ws, state, cfg, "")
+    directive = payload.get("directive", "")
+    if directive == "WAIT_HUMAN":
+        q = payload.get("question") or {}
+        opts = [o for o in q.get("options", []) if o.get("recommended")]
+        if opts:
+            cmd = (opts[0].get("command") or "").strip()
+            return f"WAIT_HUMAN — {q.get('text', '')} [recommended: {cmd}]" if cmd \
+                else f"WAIT_HUMAN — {q.get('text', '')}"
+        return f"WAIT_HUMAN — {q.get('text', '')}" if q else "WAIT_HUMAN"
+    if directive == "RUN_LOCAL":
+        return f"RUN_LOCAL — run: {payload.get('command', '')}"
+    if directive == "DISPATCH_WORKER":
+        return f"DISPATCH_WORKER [{payload.get('stage', '')}] — role {payload.get('role', '')}"
+    if directive == "CIRCUIT_BREAKER":
+        return "CIRCUIT_BREAKER — see " + str(payload.get("error_file") or "last_error.txt")
+    if directive == "DONE":
+        return "DONE — the loop is complete and archived"
+    return directive or ""
+
+
+def emit_chained(ws, state, cfg, text_msg):
+    """Print the next directive after a successful transition, JSON or text.
+
+    Call this only after the transition has been saved and audited, with the
+    already-saved `state` (it never saves again). With `--json` the directive
+    goes to stdout as one JSON object, identical in shape to `next --json`.
+    Without it, a short human-readable summary follows the command's own
+    confirmation line.
+
+    Pass `state=None` for a command that mutated workspace files without a
+    machine transition (e.g. `core --render-md`): the state is then loaded
+    here, and a missing or corrupt state.json simply yields no directive.
+
+    Total by design: the transition already happened and was persisted, so a
+    failure while building the directive prints nothing extra and returns —
+    a reporting bug must never turn a saved success into an error.
+    """
+    try:
+        if state is None:
+            with contextlib.redirect_stderr(io.StringIO()):
+                state = load_state(ws)
+        as_json = bool(getattr(_ARGS, "json", False))
+        if as_json:
+            payload = build_next_json(ws, state, cfg, text_msg)
+            print(json.dumps(payload, indent=2))
+        else:
+            summary = _chained_summary(ws, state, cfg)
+            if summary:
+                print("")
+                print(f"Next: {summary}")
+    except (Exception, SystemExit):
+        return
+
+
 def cmd_seed(ws, args):
     check_worker_guard()
     state = load_state(ws)
@@ -2558,6 +2631,7 @@ def cmd_seed(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="seed", to="SCAN", approved_by=approver)
     print("SEED -> SCAN")
+    emit_chained(ws, state, cfg, "SEED -> SCAN")
 
 
 def cmd_choose(ws, args):
@@ -2598,6 +2672,7 @@ def cmd_choose(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="choose", option=letter, to="PROTOTYPE", approved_by=approver)
     print(f"CHOOSE_SCOPE -> PROTOTYPE (Option {letter})")
+    emit_chained(ws, state, cfg, f"CHOOSE_SCOPE -> PROTOTYPE (Option {letter})")
 
 
 def _append_proto_row(text, section, round_n, trigger, notes, ts):
@@ -2668,6 +2743,7 @@ def cmd_proto(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="proto-refine", round=round_n, to="PROTOTYPE", approved_by=approver)
         print(f"PROTO_CHECK -> PROTOTYPE (round {round_n})")
+        emit_chained(ws, state, cfg, f"PROTO_CHECK -> PROTOTYPE (round {round_n})")
 
     elif action == "pivot":
         round_n = state["proto_round"]
@@ -2692,6 +2768,7 @@ def cmd_proto(ws, args):
         audit(ws, "TRANSITION", event="proto-pivot", round=round_n, to="PROTOTYPE",
               archive=str(pivot_dest.relative_to(ws.repo_root)), approved_by=approver)
         print(f"PROTO_CHECK -> PROTOTYPE (pivot, round {round_n})")
+        emit_chained(ws, state, cfg, f"PROTO_CHECK -> PROTOTYPE (pivot, round {round_n})")
 
     else:  # lock
         text = set_field(text, "5", "Decision", "`LOCKED`")
@@ -2709,6 +2786,7 @@ def cmd_proto(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="proto-lock", to="SPEC", approved_by=approver)
         print("PROTO_CHECK -> SPEC")
+        emit_chained(ws, state, cfg, "PROTO_CHECK -> SPEC")
 
 
 def cmd_approve_spec(ws, args):
@@ -2770,6 +2848,7 @@ def cmd_approve_spec(ws, args):
     audit(ws, "SPEC_HASH", digest=digest)
     audit(ws, "TRANSITION", event="approve-spec", to="BUILD", bolt=1, approved_by=approver)
     print(f"SPEC_APPROVAL -> BUILD (spec_hash={digest[:12]}...)")
+    emit_chained(ws, state, cfg, f"SPEC_APPROVAL -> BUILD (spec_hash={digest[:12]}...)")
 
 
 def cmd_advance(ws, args):
@@ -2779,6 +2858,7 @@ def cmd_advance(ws, args):
     require_breaker_clear(state, "advance")
     stage = state["stage"]
     loop = state["loop"]
+    cfg = load_config(ws)
 
     if stage == "SCAN":
         ok, msg = validate_artifact(ws, "01_sinais.md", loop)
@@ -2800,6 +2880,7 @@ def cmd_advance(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="CHOOSE_SCOPE")
         print("SCAN -> CHOOSE_SCOPE")
+        emit_chained(ws, state, cfg, "SCAN -> CHOOSE_SCOPE")
 
     elif stage == "PROTOTYPE":
         ok, msg = validate_artifact(ws, "02_prototype_log.md", loop, require_files=True)
@@ -2813,6 +2894,7 @@ def cmd_advance(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="PROTO_CHECK")
         print("PROTOTYPE -> PROTO_CHECK")
+        emit_chained(ws, state, cfg, "PROTOTYPE -> PROTO_CHECK")
 
     elif stage == "SPEC":
         ok1, m1 = validate_artifact(ws, "03_intent.md", loop)
@@ -2841,6 +2923,7 @@ def cmd_advance(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="SPEC_APPROVAL")
         print("SPEC -> SPEC_APPROVAL")
+        emit_chained(ws, state, cfg, "SPEC -> SPEC_APPROVAL")
 
     elif stage == "BUILD":
         ok, msg = validate_artifact(ws, "BOLT", loop, bolt=state["bolt"])
@@ -2854,6 +2937,7 @@ def cmd_advance(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="GATE")
         print("BUILD -> GATE")
+        emit_chained(ws, state, cfg, "BUILD -> GATE")
 
     elif stage == "REVIEW":
         review_path = ws.artifact("06_review.md")
@@ -2871,6 +2955,7 @@ def cmd_advance(ws, args):
             save_state(ws, state)
             audit(ws, "TRANSITION", event="advance", to="BOLT_CHECK", review="APPROVED")
             print("REVIEW -> BOLT_CHECK (APPROVED)")
+            emit_chained(ws, state, cfg, "REVIEW -> BOLT_CHECK (APPROVED)")
         elif first.startswith("STATUS: BLOCKED"):
             with open(review_path, "r", encoding="utf-8") as fh:
                 review_text = fh.read()
@@ -2893,6 +2978,7 @@ def cmd_advance(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="DEPLOY_CONFIRM")
         print("PUBLISH -> DEPLOY_CONFIRM")
+        emit_chained(ws, state, cfg, "PUBLISH -> DEPLOY_CONFIRM")
 
     elif stage == "MEASURE":
         ok1, m1 = validate_artifact(ws, "08_medicoes.md", loop)
@@ -2915,6 +3001,7 @@ def cmd_advance(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="CLOSE_LOOP")
         print("MEASURE -> CLOSE_LOOP")
+        emit_chained(ws, state, cfg, "MEASURE -> CLOSE_LOOP")
 
 
 def _handle_failure(ws, state, reason, exit_code, advance=False):
@@ -3327,6 +3414,7 @@ def cmd_gate(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="gate-pass", to="REVIEW")
         print("GATE -> REVIEW (PASS)")
+        emit_chained(ws, state, cfg, "GATE -> REVIEW (PASS)")
         return
 
     # FAIL
@@ -3550,6 +3638,7 @@ def cmd_next_bolt(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="next-bolt", to="BUILD", bolt=state["bolt"], approved_by=approver)
     print(f"BOLT_CHECK -> BUILD (bolt {state['bolt']})")
+    emit_chained(ws, state, cfg, f"BOLT_CHECK -> BUILD (bolt {state['bolt']})")
 
 
 def cmd_steer(ws, args):
@@ -3584,6 +3673,7 @@ def cmd_steer(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="steer", to="BUILD", breaker_cleared=breaker_was_tripped, approved_by=approver)
     print("steer -> BUILD (human_feedback.md written)")
+    emit_chained(ws, state, cfg, "steer -> BUILD (human_feedback.md written)")
 
 
 def cmd_finish_build(ws, args):
@@ -3610,6 +3700,7 @@ def cmd_finish_build(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="finish-build", to="PUBLISH", approved_by=approver)
     print("BOLT_CHECK -> PUBLISH")
+    emit_chained(ws, state, cfg, "BOLT_CHECK -> PUBLISH")
 
 
 def cmd_reset_breaker(ws, args):
@@ -3625,6 +3716,7 @@ def cmd_reset_breaker(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="reset-breaker", to="BUILD", approved_by=approver)
     print("reset-breaker -> BUILD (last_error.txt kept)")
+    emit_chained(ws, state, cfg, "reset-breaker -> BUILD (last_error.txt kept)")
 
 
 REWORK_ROUTES = {
@@ -3655,6 +3747,8 @@ def cmd_rework(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="rework", to=target, approved_by=approver)
     print(f"{stage} -> {target} (rework: rewrite {outputs} incorporating human_feedback.md)")
+    emit_chained(ws, state, cfg,
+                 f"{stage} -> {target} (rework: rewrite {outputs} incorporating human_feedback.md)")
 
 
 def cmd_confirm_deploy(ws, args):
@@ -3686,6 +3780,7 @@ def cmd_confirm_deploy(ws, args):
     save_state(ws, state)
     audit(ws, "TRANSITION", event="confirm-deploy", to="MEASURE", approved_by=approver)
     print("DEPLOY_CONFIRM -> MEASURE")
+    emit_chained(ws, state, cfg, "DEPLOY_CONFIRM -> MEASURE")
 
 
 def cmd_close_loop(ws, args):
@@ -3780,11 +3875,13 @@ def cmd_close_loop(ws, args):
         ws.proto_dir(state["loop"]).mkdir(parents=True, exist_ok=True)
         audit(ws, "TRANSITION", event="close-loop-next", to="SEED", loop=state["loop"], approved_by=approver)
         print(f"CLOSE_LOOP -> SEED (loop {state['loop']})")
+        emit_chained(ws, state, cfg, f"CLOSE_LOOP -> SEED (loop {state['loop']})")
     else:
         state["stage"] = "DONE"
         save_state(ws, state)
         audit(ws, "TRANSITION", event="close-loop", to="DONE", approved_by=approver)
         print("CLOSE_LOOP -> DONE")
+        emit_chained(ws, state, cfg, "CLOSE_LOOP -> DONE")
 
 
 # --------------------------------------------------------------------------- #
@@ -3796,50 +3893,59 @@ def build_parser():
     p.add_argument("--root", help="Override the .loops workspace location.")
     sub = p.add_subparsers(dest="command")
 
+    def chain_json(parser):
+        """Every state-mutating command can chain the next directive as JSON."""
+        parser.add_argument(
+            "--json", action="store_true",
+            help="After a successful transition, also print the next directive as JSON.",
+        )
+        return parser
+
     sub.add_parser("init", help="Initialize the .loops workspace.")
     s = sub.add_parser("status", help="Print current state summary.")
     s = sub.add_parser("next", help="Print the next orchestrator directive.")
     s.add_argument("--json", action="store_true", help="Emit machine-readable JSON for orchestrators.")
-    s = sub.add_parser("rework", help="Send work back to the worker stage with feedback.")
+    s = chain_json(sub.add_parser("rework", help="Send work back to the worker stage with feedback."))
     s.add_argument("--feedback", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    sub.add_parser("advance", help="Validate artifacts and transition state.")
-    sub.add_parser("gate", help="Run spec hash check, gates, and plugins.")
-    s = sub.add_parser("seed", help="SEED -> SCAN.")
+    s = chain_json(sub.add_parser("advance", help="Validate artifacts and transition state."))
+    s = chain_json(sub.add_parser("gate", help="Run spec hash check, gates, and plugins."))
+    s = chain_json(sub.add_parser("seed", help="SEED -> SCAN."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("choose", help="CHOOSE_SCOPE -> PROTOTYPE.")
+    s = chain_json(sub.add_parser("choose", help="CHOOSE_SCOPE -> PROTOTYPE."))
     s.add_argument("--option", required=True)
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("proto", help="PROTO_CHECK steering.")
+    s = chain_json(sub.add_parser("proto", help="PROTO_CHECK steering."))
     s.add_argument("--action", required=True, choices=["refine", "pivot", "lock"])
     s.add_argument("--variant", default="")
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("approve-spec", help="SPEC_APPROVAL -> BUILD.")
+    s = chain_json(sub.add_parser("approve-spec", help="SPEC_APPROVAL -> BUILD."))
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("next-bolt", help="BOLT_CHECK -> BUILD (bolt+1).")
+    s = chain_json(sub.add_parser("next-bolt", help="BOLT_CHECK -> BUILD (bolt+1)."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("steer", help="Write human_feedback.md -> BUILD.")
+    s = chain_json(sub.add_parser("steer", help="Write human_feedback.md -> BUILD."))
     s.add_argument("--feedback", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("finish-build", help="BOLT_CHECK -> PUBLISH.")
+    s = chain_json(sub.add_parser("finish-build", help="BOLT_CHECK -> PUBLISH."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("confirm-deploy", help="DEPLOY_CONFIRM -> MEASURE.")
+    s = chain_json(sub.add_parser("confirm-deploy", help="DEPLOY_CONFIRM -> MEASURE."))
     s.add_argument("--tag", default="")
     s.add_argument("--url", default="")
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("reset-breaker", help="Clear circuit breaker -> BUILD.")
+    s = chain_json(sub.add_parser("reset-breaker", help="Clear circuit breaker -> BUILD."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = sub.add_parser("close-loop", help="Archive loop and reset.")
+    s = chain_json(sub.add_parser("close-loop", help="Archive loop and reset."))
     s.add_argument("--next", action="store_true")
     s.add_argument("--candidate", default="")
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     sub.add_parser("doctor", help="Run health checks on the workspace.")
-    s = sub.add_parser("core", help="Validate the project core, or render core.md from core.json.")
+    s = chain_json(sub.add_parser(
+        "core", help="Validate the project core, or render core.md from core.json."))
     s.add_argument("--check", action="store_true",
                    help="Validate .loops/core.json and .loops/core.md (the default).")
     s.add_argument("--render-md", dest="render_md", action="store_true",
@@ -3871,11 +3977,13 @@ COMMANDS = {
 
 
 def main(argv=None):
+    global _ARGS
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help()
         sys.exit(EXIT_FAIL)
+    _ARGS = args
     ws = Workspace(args.root)
     COMMANDS[args.command](ws, args)
 
