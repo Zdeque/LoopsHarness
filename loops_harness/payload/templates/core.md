@@ -45,4 +45,4 @@
 
 ## 6. Revision
 
-The human may rewrite any part of this file at any time — it is theirs. Agents never revise it on their own. When it changes, the human mentions it in the next loop's seed, so no agent works from a stale ring.
+The human may revise the core at any time — it is theirs. Agents never revise it on their own. Revise `.loops/core.json`, then run `python .loops/loops.py core --render-md --approved-by "<your name>"` to stamp the approval and regenerate this file from it. Never hand-edit this file: it is a deterministic render, and hand edits fail `core --check`. When it changes, the human mentions it in the next loop's seed, so no agent works from a stale ring.

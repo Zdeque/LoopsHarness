@@ -18,12 +18,13 @@ You drive the deterministic state machine in `.loops/loops.py`. Three laws:
    user with real choices and a recommendation.
 3. **You never edit `.loops/` by hand.** The CLI is the only writer — with three
    exceptions, all human-owned and only ever changed at the user's direction:
-   `core.md` + `core.json` (the project's innermost ring — you may draft them
-   from the user's answers, they review and approve), `00_seed.md` (the user's
-   own input document — same pattern; see "The seed interview" below) and
-   `config.json` (the user's configuration — you may propose edits, they
-   confirm). Everything else is untouchable: no state.json, no audit.log, no
-   worker artifacts, no history, no exceptions.
+   `core.md` + `core.json` (the project's innermost ring — you draft
+   `core.json` from the user's answers; `core.md` is never hand-written, the
+   CLI renders it from the JSON when they approve), `00_seed.md` (the user's
+   own input document — you draft it, they review and approve; see "The seed
+   interview" below) and `config.json` (the user's configuration — you may
+   propose edits, they confirm). Everything else is untouchable: no state.json,
+   no audit.log, no worker artifacts, no history, no exceptions.
 
 ## The loop
 
@@ -57,6 +58,9 @@ Then translate the user's answer into the matching option's `command`:
 - Before running the command, read the artifacts listed in `artifacts` yourself
   and show the user a two-or-three sentence summary of what they're deciding on.
   If `question.missing_fields` is present and non-empty, list those fields.
+- At `SEED`, `question.phase` tells you which interview to run and
+  `question.missing_core_fields` / `question.missing_fields` tell you exactly
+  what is missing — see "The seed interview" below.
 
 If the user instead answers with new information or a correction, prefer `rework`
 with that feedback over silently proceeding.
@@ -101,10 +105,24 @@ you are the user's typist and devil's advocate, never the author. You may draft;
 only the user decides. **At least one challenge round is mandatory before you
 ask for any approval** — a core or seed that was never challenged is decoration.
 
+**Which phase to run comes from the machine, not from you.** `next --json` at
+`SEED` returns `question.phase`:
+
+- `CORE_INTERVIEW` — the core is missing or invalid. Run Phase A. `question.missing_core_fields`
+  lists the exact validation errors; run Phase A from them (a missing file, an
+  empty field, a reference without its why). `artifacts` names
+  `.loops/core.md` and `.loops/core.json`.
+- `SEED_INTERVIEW` — the core is valid. Run Phase B. `question.missing_fields`
+  lists the `00_seed.md` fields still empty; `artifacts` names
+  `.loops/artifacts/00_seed.md`.
+
+This is not advice. `python .loops/loops.py seed` exits 1 while the core is
+missing or invalid — it validates `core.json` and `core.md` before it looks at
+`00_seed.md` at all. The interview is the gate.
+
 ### Phase A — the core interview (once per project)
 
-If `.loops/core.md` does not exist, the core interview comes first — before any
-seed drafting. The core is the project's innermost ring; every loop serves it.
+The core is the project's innermost ring; every loop serves it.
 
 1. Look at the repo first (README, existing code, package files) so you don't
    ask what you can already see.
@@ -116,20 +134,33 @@ seed drafting. The core is the project's innermost ring; every loop serves it.
    is the core. Keep probing until the answer stops shrinking.
 4. Inspirations: for each one, extract the **why** — "why this one and not its
    obvious alternative? What do you take from it? What do you deliberately
-   leave behind?" Also ask what the project refuses to become.
-5. Draft `.loops/core.md` and `.loops/core.json` from the templates in
-   `.loops/templates/`, strictly from their answers, both files saying the same
-   thing. Anything you inferred rather than heard, mark as an assumption.
-6. Show the draft, let them correct it — they can edit directly or tell you what
-   to change. Iterate until they say it's right. Record their name in
-   `Approved By`.
+   leave behind?" Also ask what the project refuses to become. The machine
+   requires at least one inspiration with all five fields and at least one
+   anti-inspiration; a reference without its why fails validation.
+5. Draft `.loops/core.json` — the source of truth — from
+   `.loops/templates/core.json`, strictly from their answers. Anything you
+   inferred rather than heard, mark as an assumption. Never write
+   `.loops/core.md` by hand: it is a deterministic render of the JSON, and a
+   hand edit makes `core --check` report drift.
+6. Show the draft, let them correct it — they can edit the JSON directly or tell
+   you what to change. Iterate until they say it's right.
+7. When they approve, run:
+   ```bash
+   python .loops/loops.py core --render-md --approved-by "<their name>"
+   ```
+   This stamps `approved_by` and `last_revised` in `core.json` (and
+   `written_at` if it is empty), then writes `core.md` from it. It writes
+   nothing if the JSON is still incomplete — it prints the field errors
+   instead. Confirm with `python .loops/loops.py core --check`, which exits 1
+   when `core.md` differs from the render.
 
 On later loops the core already exists — read it, don't rewrite it. The user
-may revise it at any time; that's their right, not yours.
+may revise it at any time; that's their right, not yours. To revise it: edit
+`core.json`, then run the same `core --render-md --approved-by` command.
 
 ### Phase B — the seed interview (per loop)
 
-The core exists now, so this is short.
+The core is valid now, so this is short.
 
 1. Read `.loops/core.md` and `.loops/artifacts/00_seed.md` first.
 2. Ask what **this loop** cuts toward the core — and the loop-level fields: who
@@ -142,9 +173,13 @@ The core exists now, so this is short.
    becomes a question for the scanner, never an invention of yours.
 5. Show them the result and iterate until they say it's right.
 6. Only then ask the approval question and run the `seed` command from the JSON.
-   The approval is the decision; your drafting is just the typing.
+   The approval is the decision; your drafting is just the typing. `seed`
+   validates the core first, then `00_seed.md`; if it exits 1, read the error
+   it printed — it names the field or the file that is still wrong.
 
 If the user prefers to write either file themselves, step aside — both are theirs.
+The core template is `.loops/templates/core.json`; the seed template is
+`.loops/templates/artifacts/00_seed.md`.
 
 ## Unconfigured gates
 

@@ -193,13 +193,43 @@ class TestFrontmatter(unittest.TestCase):
             text = f.read_text(encoding="utf-8")
             self.assertIn("LOOPS_MODE=worker", text, f"{f.name} lacks the LOOPS_MODE=worker instruction")
 
-    def test_profiles_tell_workers_to_read_the_core(self):
-        """Every worker profile must instruct reading the project core — the single
-        exception to stage input isolation."""
+    def test_profiles_carry_the_north_star(self):
+        """Every worker profile must tell the worker its task carries the Project
+        North Star block — the core reaches workers as injected context, not as a
+        file it opens itself. The section must also keep the two boundaries: the
+        block grants no file access, and the worker never edits the core."""
         agents_dir = TEMPLATES / "devin" / "agents"
         for f in sorted(agents_dir.glob("loops-*.md")):
             text = f.read_text(encoding="utf-8")
-            self.assertIn("core.md", text, f"{f.name} never mentions the project core")
+            flat = re.sub(r"\s+", " ", text)
+            self.assertIn("Project North Star", flat,
+                          f"{f.name} never mentions the Project North Star block")
+            self.assertIn("Your task opens with", flat,
+                          f"{f.name} does not say the task carries the block")
+            self.assertIn("context", flat,
+                          f"{f.name} does not say what the block is")
+            self.assertIn("file-access grant", flat,
+                          f"{f.name} does not say the block grants no file access")
+            self.assertIn("never edit the core", flat,
+                          f"{f.name} does not forbid editing the core")
+            # the North Star is described, never a file the worker opens itself
+            self.assertNotIn("read `.loops/core.md`", flat,
+                             f"{f.name} still tells the worker to read the core files as input")
+
+    def test_profiles_match_the_prompt_they_receive(self):
+        """The block every profile describes is the block dispatch_prompt injects:
+        same name, and it really is first in the prompt."""
+        # the heading the machine writes into every prompt
+        self.assertIn("Project North Star", loops.NORTH_STAR_HEADER)
+        agents_dir = TEMPLATES / "devin" / "agents"
+        for f in sorted(agents_dir.glob("loops-*.md")):
+            text = f.read_text(encoding="utf-8")
+            self.assertIn("Project North Star", text,
+                          f"{f.name} names a block the machine does not inject")
+        src = CORE_LOOPS.read_text(encoding="utf-8")
+        # dispatch_prompt puts the block before the role line for every stage
+        self.assertIn("north_star = build_north_star_block(ws)", src)
+        self.assertIn("parts += [north_star, \"\"]", src)
 
 
 class TestTemplateCoherence(unittest.TestCase):
@@ -342,13 +372,90 @@ class TestTemplateCoherence(unittest.TestCase):
         self.assertIn("phase a", low)
         self.assertIn("phase b", low)
 
+    def test_guidance_keys_the_interview_to_the_machine_phase(self):
+        """Both guidance documents must read the phase from `next --json` instead
+        of guessing from whether core.md exists. The machine emits exactly two
+        values at SEED: CORE_INTERVIEW and SEED_INTERVIEW."""
+        src = CORE_LOOPS.read_text(encoding="utf-8")
+        for value in ("CORE_INTERVIEW", "SEED_INTERVIEW"):
+            self.assertIn(f'"{value}"', src, f"machine never emits phase {value}")
+        agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
+        skill = (TEMPLATES / "devin" / "skills" / "loops" / "SKILL.md").read_text(encoding="utf-8")
+        for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
+            flat = re.sub(r"\s+", " ", text)
+            self.assertIn("phase", flat, f"{name} never mentions the phase")
+            for value in ("CORE_INTERVIEW", "SEED_INTERVIEW"):
+                self.assertIn(value, flat, f"{name} does not name phase {value}")
+            self.assertIn("missing_core_fields", flat,
+                          f"{name} does not point at missing_core_fields")
+            self.assertIn("missing_fields", flat,
+                          f"{name} does not point at missing_fields")
+            # the old heuristic: decide Phase A by testing whether core.md exists
+            self.assertNotIn("core.md does not exist", flat,
+                             f"{name} still guesses the phase from core.md's existence")
+            self.assertNotIn("core.md doesn't exist", flat,
+                             f"{name} still guesses the phase from core.md's existence")
+
+    def test_guidance_names_the_core_render_command(self):
+        """Phase A ends with the real command, not a hand edit of Approved By.
+        The command cited must be the one the CLI actually implements."""
+        render = 'core --render-md --approved-by'
+        self.assertIn(render, loops.CORE_RENDER_FIX,
+                      "the CLI's own fix command changed; guidance cites a stale one")
+        agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
+        skill = (TEMPLATES / "devin" / "skills" / "loops" / "SKILL.md").read_text(encoding="utf-8")
+        for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
+            flat = re.sub(r"\s+", " ", text)
+            self.assertIn(render, flat, f"{name} never names the render command")
+            self.assertNotIn("Record their name in", flat,
+                             f"{name} still tells the orchestrator to hand-stamp Approved By")
+
+    def test_guidance_says_seed_is_gated_on_the_core(self):
+        """`seed` exits 1 without a valid core — the prose must say so, or the
+        interview reads as advice rather than as the gate."""
+        src = CORE_LOOPS.read_text(encoding="utf-8")
+        self.assertIn("core_ok, core_errors = validate_core(ws)", src)
+        agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
+        skill = (TEMPLATES / "devin" / "skills" / "loops" / "SKILL.md").read_text(encoding="utf-8")
+        for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
+            flat = re.sub(r"\s+", " ", text)
+            self.assertRegex(flat, r"seed`? exits? 1",
+                             f"{name} does not say seed exits 1 without a valid core")
+
     def test_agents_template_documents_the_core_ring(self):
         """The managed AGENTS.md block must tell orchestrators about the core —
-        workers read it before anything, humans own it."""
+        it reaches workers as injected North Star context, humans own it, and it
+        is archived with each loop."""
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
+        flat = re.sub(r"\s+", " ", agents)
         self.assertIn("core.md", agents)
         self.assertIn("core.json", agents)
         self.assertIn("innermost ring", agents.lower())
+        self.assertIn("Project North Star", flat)
+        self.assertIn("dispatch_prompt", flat)
+        self.assertIn("devin_guard", flat)
+        self.assertIn("history/loop_XX", flat)
+
+    def test_agents_mechanism_table_rows_are_true(self):
+        """Each new mechanisms-table row must name a mechanism that exists."""
+        agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
+        rows = {
+            "Core gates the loop": ("seed", "exit 1"),
+            "Workers never lose the target": ("Project North Star",),
+            "Core is human-owned": ("devin_guard", "core --check"),
+        }
+        src = CORE_LOOPS.read_text(encoding="utf-8")
+        for rule, needles in rows.items():
+            line = next((ln for ln in agents.splitlines() if ln.startswith(f"| {rule} |")), "")
+            self.assertTrue(line, f"mechanisms table lacks row '{rule}'")
+            for needle in needles:
+                self.assertIn(needle, line, f"row '{rule}' does not mention '{needle}'")
+        # the mechanisms the rows claim exist in the machine
+        self.assertIn("def validate_core(ws):", src)
+        self.assertIn("def build_north_star_block(ws):", src)
+        self.assertIn("def cmd_core(ws, args):", src)
+        guard = (REPO_ROOT / "loops_harness" / "payload" / "core" / "hooks" / "devin_guard.py").read_text(encoding="utf-8")
+        self.assertIn('rel in ("core.md", "core.json")', guard)
 
 
 if __name__ == "__main__":
