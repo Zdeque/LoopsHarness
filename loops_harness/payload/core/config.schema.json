@@ -69,6 +69,10 @@
       "type": "array",
       "description": "Free-text constraints appended to every dispatched worker prompt.",
       "items": { "type": "string" }
+    },
+    "worker_runner": {
+      "type": "string",
+      "description": "Optional headless worker execution, off by default. The default \"subagent\" means nothing changes: the orchestrator dispatches a sub-session for each worker stage. Any other value is a command template containing the {prompt_file} placeholder, which `loops.py run-worker` runs as the worker instead (e.g. \"claude -p {prompt_file}\"). The template is split into arguments (no shell) and run with LOOPS_MODE=worker and LOOPS_WORKER_STAGE set; the prompt is written to .loops/.tmp/worker_prompt_<stage>.md and deleted afterwards. On exit 0 the machine advances; any failure (non-zero exit, timeout, start error) leaves the state untouched."
     }
   }
 }

@@ -107,6 +107,11 @@ def protected_path_reason(path_str, ws):
         rel = p[len(".loops/"):]
     else:
         return None
+    # .loops/.tmp/ is harness-owned scratch (e.g. the run-worker prompt file).
+    # It is never a deliverable and never authoritative: the CLI writes it and
+    # deletes it on every path, so nobody is blocked from touching it.
+    if rel == ".tmp" or rel.startswith(".tmp/"):
+        return None
     if rel == "state.json":
         return "state.json is owned by the loops.py CLI; never edit it directly"
     if rel == "audit.log":

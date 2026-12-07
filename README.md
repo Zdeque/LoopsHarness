@@ -205,6 +205,7 @@ Installed with `--platform devin` (the default), you also get:
 | `status` | loop/bolt/stage summary — the only command workers may run |
 | `next [--json]` | print the next directive |
 | `advance` | validate outputs and move forward |
+| `run-worker [--timeout S]` | optional, off by default: run the configured headless worker, then advance |
 | `gate` | hash check → scope check → gates → plugins → evidence |
 | `core [--check] [--render-md]` | validate or render .loops/core.md from .loops/core.json |
 | `seed` | validate the seed, enter SCAN |

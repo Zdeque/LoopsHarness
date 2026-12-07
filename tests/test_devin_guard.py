@@ -168,6 +168,34 @@ class GuardCase(unittest.TestCase):
         r = self.run_guard("exec-guard", self.payload(command="echo x > .loops/state.json"))
         self.assertEqual(r.returncode, 2)
 
+    def test_tmp_scratch_is_never_protected(self):
+        """.loops/.tmp/ is harness-owned scratch (the run-worker prompt file).
+
+        The harness itself writes and deletes it, so the guard must let both a
+        write tool and a shell write/delete through — in either mode.
+        """
+        for worker in (False, True):
+            r = self.run_guard(
+                "write-guard",
+                self.payload(file_path=".loops/.tmp/worker_prompt_BUILD.md"), worker=worker)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = self.run_guard(
+                "exec-guard",
+                self.payload(command="echo x > .loops/.tmp/worker_prompt_BUILD.md"),
+                worker=worker)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = self.run_guard(
+                "exec-guard",
+                self.payload(command="rm -f .loops/.tmp/worker_prompt_BUILD.md"),
+                worker=worker)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        # the allowance is scoped to .tmp/: a sibling stays protected
+        r = self.run_guard(
+            "exec-guard", self.payload(command="echo x > .loops/tmp_not_scratch/state.json"))
+        self.assertEqual(r.returncode, 0, "only .loops/.tmp/ is scratch; a look-alike name is not")
+        r = self.run_guard("exec-guard", self.payload(command="echo x > .loops/state.json"))
+        self.assertEqual(r.returncode, 2)
+
     # --- fail-open behavior ------------------------------------------------------
 
     def test_no_workspace_allows(self):

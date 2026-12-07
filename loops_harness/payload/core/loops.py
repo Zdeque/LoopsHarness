@@ -51,6 +51,11 @@ DEFAULT_CONFIG = {
         "Never modify .loops/artifacts/04_spec.md after human approval.",
         "Keep each Bolt focused on the files listed in 04_spec.md Section 4.",
     ],
+    # Optional headless worker execution. "subagent" (the default) means the
+    # orchestrator dispatches a sub-session, exactly as before; any other value
+    # is a command template with the {prompt_file} placeholder, run by
+    # `run-worker` (e.g. "claude -p {prompt_file}").
+    "worker_runner": "subagent",
 }
 
 DEFAULT_STATE = {
@@ -201,6 +206,11 @@ class Workspace:
     @property
     def sealed_dir(self):
         return self.workspace / ".sealed"
+
+    @property
+    def tmp_dir(self):
+        """Harness-owned scratch space (never a worker deliverable)."""
+        return self.workspace / ".tmp"
 
     def artifact(self, name):
         return self.artifacts_dir / name
@@ -996,6 +1006,19 @@ def validate_config(cfg):
         isinstance(x, str) for x in cfg["worker_constraints"]
     ):
         die("config.json: 'worker_constraints' must be a list of strings.")
+    # Optional: worker_runner. "subagent" (or absent) is the default: nothing
+    # changes. Anything else is a command template that must carry the
+    # {prompt_file} placeholder, or run-worker would have nothing to point the
+    # child at. A blank string is treated as absent.
+    if "worker_runner" in cfg:
+        runner = cfg["worker_runner"]
+        if not isinstance(runner, str):
+            die("config.json: 'worker_runner' must be a string.")
+        if runner.strip() and runner.strip() != "subagent" and "{prompt_file}" not in runner:
+            die(
+                "config.json: 'worker_runner' is a command template and must contain "
+                "the '{prompt_file}' placeholder (e.g. \"claude -p {prompt_file}\")."
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -1513,6 +1536,40 @@ def check_worker_guard():
             "error: LOOPS_MODE=worker refuses this command (anti-recursion guard).\n"
         )
         sys.exit(EXIT_WORKER)
+
+
+# --------------------------------------------------------------------------- #
+# Optional headless worker runner
+#
+# OFF BY DEFAULT. `worker_runner` is "subagent" unless the human sets it to a
+# command template containing {prompt_file}; only then does `next` offer
+# `run-worker` instead of a sub-session dispatch.
+# --------------------------------------------------------------------------- #
+
+# Stages where a worker is dispatched (the stages `run-worker` may serve).
+WORKER_STAGES = {"SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"}
+
+WORKER_RUNNER_SUBAGENT = "subagent"
+WORKER_RUNNER_PLACEHOLDER = "{prompt_file}"
+
+
+def worker_runner_template(cfg):
+    """The configured worker_runner command template, or "" for none.
+
+    "subagent" (and absent/blank) mean no headless runner: the orchestrator
+    dispatches a sub-session exactly as it always has.
+    """
+    runner = cfg.get("worker_runner", WORKER_RUNNER_SUBAGENT)
+    if not isinstance(runner, str):
+        return ""
+    runner = runner.strip()
+    if not runner or runner == WORKER_RUNNER_SUBAGENT:
+        return ""
+    return runner
+
+
+def worker_runner_configured(cfg):
+    return bool(worker_runner_template(cfg))
 
 
 # --------------------------------------------------------------------------- #
@@ -2781,6 +2838,16 @@ def build_next_json(ws, state, cfg, text_msg):
         role = {"SCAN": "scanner", "PROTOTYPE": "prototyper", "SPEC": "specifier",
                 "BUILD": "builder", "REVIEW": "reviewer", "PUBLISH": "publisher",
                 "MEASURE": "analyst"}[stage]
+        if worker_runner_configured(cfg):
+            # Headless runner configured: the same verbatim prompt is handed to
+            # a child process by run-worker instead of to a sub-session. The
+            # default ("subagent") never reaches this branch, so the payload of
+            # an unconfigured workspace is unchanged.
+            out["directive"] = "RUN_LOCAL"
+            out["command"] = f"{py_launcher()} .loops/loops.py run-worker"
+            out["role"] = role
+            out["subagent_profile"] = f"loops-{role}"
+            return out
         out["directive"] = "DISPATCH_WORKER"
         out["role"] = role
         out["subagent_profile"] = f"loops-{role}"
@@ -2837,6 +2904,10 @@ def _next_text(ws, state, cfg):
     if stage == "DONE":
         return "DONE"
     if stage in ("SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"):
+        if worker_runner_configured(cfg):
+            # Mirror build_next_json: a configured headless runner makes the
+            # worker dispatch a local command, not a sub-session dispatch.
+            return f"RUN_LOCAL: {py_launcher()} .loops/loops.py run-worker"
         return dispatch_prompt(stage, state, cfg, ws)
     return f"UNKNOWN stage: {stage}"
 
@@ -3329,6 +3400,18 @@ def cmd_advance(ws, args):
     require_fresh_poll(ws, state)
     require_stage(state, ADVANCE_STAGES, "advance")
     require_breaker_clear(state, "advance")
+    advance_state(ws, state)
+
+
+def advance_state(ws, state):
+    """Validate the current stage's outputs and perform the real transition.
+
+    Split out of cmd_advance so `run-worker` moves the machine forward through
+    exactly the same validation, not a reimplementation. The caller has already
+    loaded state, checked the worker guard, the fresh poll, the stage and the
+    breaker; this function loads the config and either transitions (saving,
+    auditing, printing and chaining) or exits with the validation failure.
+    """
     stage = state["stage"]
     loop = state["loop"]
     cfg = load_config(ws)
@@ -3480,6 +3563,135 @@ def cmd_advance(ws, args):
         audit(ws, "TRANSITION", event="advance", to="CLOSE_LOOP")
         print("MEASURE -> CLOSE_LOOP")
         emit_chained(ws, state, cfg, "MEASURE -> CLOSE_LOOP")
+
+
+def cmd_run_worker(ws, args):
+    """Run the configured headless worker for the current stage (OPTIONAL).
+
+    Off by default: it needs `worker_runner` in config.json to be a command
+    template containing {prompt_file}. The prompt is written to
+    .loops/.tmp/worker_prompt_<stage>.md, the template is split with
+    shlex.split and run WITHOUT a shell (so the prompt path is never
+    interpreted by one), the child gets LOOPS_MODE=worker in its environment,
+    and the temp prompt is deleted on every path. On exit 0 the machine
+    advances through the real advance validation; on any failure it does not.
+    """
+    check_worker_guard()
+    state = load_state(ws)
+    require_fresh_poll(ws, state)
+    stage = state["stage"]
+    if stage not in WORKER_STAGES:
+        die(
+            f"command 'run-worker' is invalid in stage {stage}. "
+            f"Expected stage(s): {', '.join(sorted(WORKER_STAGES))}.",
+            EXIT_FAIL,
+        )
+    require_breaker_clear(state, "run-worker")
+    cfg = load_config(ws)
+    template = worker_runner_template(cfg)
+    if not template:
+        die(
+            "no headless runner configured: config.json 'worker_runner' is "
+            f"'{cfg.get('worker_runner', WORKER_RUNNER_SUBAGENT)}'. Dispatch a sub-session "
+            "instead, or set worker_runner to a command template containing "
+            f"{WORKER_RUNNER_PLACEHOLDER} (e.g. \"claude -p {WORKER_RUNNER_PLACEHOLDER}\").",
+            EXIT_FAIL,
+        )
+
+    # Split first: a malformed template must fail before anything is written.
+    try:
+        argv = shlex.split(template)
+    except ValueError as exc:
+        audit(ws, "WORKER_RUN_FAIL", stage=stage, reason="bad_template", detail=str(exc))
+        die(f"worker_runner is not a valid command template: {exc}", EXIT_FAIL)
+    if not argv:
+        audit(ws, "WORKER_RUN_FAIL", stage=stage, reason="bad_template")
+        die("worker_runner is empty after parsing.", EXIT_FAIL)
+    if not any(WORKER_RUNNER_PLACEHOLDER in arg for arg in argv):
+        # validate_config already rejects this; belt and braces for a
+        # config.json edited mid-flight.
+        die(
+            f"worker_runner must contain the {WORKER_RUNNER_PLACEHOLDER} placeholder.",
+            EXIT_FAIL,
+        )
+
+    timeout = getattr(args, "timeout", None) or cfg.get("gate_timeout_sec", 1800)
+    prompt = dispatch_prompt(stage, state, cfg, ws)
+    ws.tmp_dir.mkdir(parents=True, exist_ok=True)
+    prompt_file = ws.tmp_dir / f"worker_prompt_{stage}.md"
+    prompt_file.write_text(prompt, encoding="utf-8")
+    prompt_arg = str(prompt_file)
+    resolved = [arg.replace(WORKER_RUNNER_PLACEHOLDER, prompt_arg) for arg in argv]
+    rel_prompt = prompt_file.relative_to(ws.repo_root).as_posix()
+
+    env = dict(os.environ)
+    env["LOOPS_MODE"] = "worker"
+    env["LOOPS_WORKER_STAGE"] = stage
+
+    # The resolved command is the human's own configuration, so echoing it is
+    # safe; the environment is never printed.
+    print(f"run-worker [{stage}]: {' '.join(shlex.quote(a) for a in resolved)}")
+    failure = None
+    try:
+        r = subprocess.run(
+            resolved, cwd=ws.repo_root, env=env, timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        code = r.returncode
+    except subprocess.TimeoutExpired:
+        code = "TIMEOUT"
+        failure = f"worker timed out after {timeout}s"
+    except (OSError, ValueError) as exc:
+        code = "ERROR"
+        failure = f"worker could not start: {exc}"
+    finally:
+        # Always: success, non-zero exit, timeout, or a raised exception.
+        try:
+            prompt_file.unlink()
+        except OSError:
+            pass
+
+    if failure is None and code != 0:
+        failure = f"worker exited with code {code}"
+
+    if failure is not None:
+        audit(ws, "WORKER_RUN_FAIL", stage=stage, exit_code=code, reason=failure)
+        _write_worker_error(
+            ws,
+            f"WORKER_RUN_FAIL: {failure}\n"
+            f"  stage: {stage}\n"
+            f"  command: {' '.join(resolved)}\n"
+            f"  prompt: {rel_prompt} (deleted after the run)\n"
+            "  The machine did not advance.\n",
+        )
+        sys.stderr.write(f"error: {failure}\n")
+        sys.exit(EXIT_FAIL)
+
+    audit(ws, "WORKER_RUN", stage=stage, exit_code=0)
+    print(f"run-worker [{stage}]: worker exited 0")
+    # The real advance: same validation, same transition, same audit, same
+    # chained directive. A validation failure exits 1 with the machine intact.
+    advance_state(ws, state)
+
+
+def _write_worker_error(ws, text):
+    """Record a headless-worker failure honestly.
+
+    last_error.txt is the established channel for what a failing worker must
+    fix: append to it when it already exists (a REVIEW BLOCKED wrote the
+    reviewer's findings there, and they must survive), otherwise write it.
+    """
+    path = ws.artifact("last_error.txt")
+    if path.exists():
+        try:
+            prior = path.read_text(encoding="utf-8")
+        except OSError:
+            prior = ""
+        text = prior + ("\n" if prior and not prior.endswith("\n") else "") + text
+    try:
+        path.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _handle_failure(ws, state, reason, exit_code, advance=False):
@@ -4434,6 +4646,26 @@ def build_parser():
     s.add_argument("--feedback", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("advance", help="Validate artifacts and transition state."))
+    s = chain_json(sub.add_parser(
+        "run-worker",
+        help="OPTIONAL, off by default: run the configured headless worker, then advance.",
+        description=(
+            "Run the configured headless worker for the current stage, then advance "
+            "through the real validation. OPTIONAL and OFF BY DEFAULT: it requires "
+            "config.json 'worker_runner' to be a command template containing "
+            "{prompt_file} (e.g. \"claude -p {prompt_file}\"). With the default "
+            "'subagent' this command exits 1 and the orchestrator dispatches a "
+            "sub-session instead. The template is split into arguments and run "
+            "without a shell; the child receives LOOPS_MODE=worker and "
+            "LOOPS_WORKER_STAGE=<stage>, and the prompt file in .loops/.tmp/ is "
+            "deleted on every path. A non-zero exit, a timeout, or a start error "
+            "is a failure: the machine does not advance."
+        ),
+    ))
+    s.add_argument(
+        "--timeout", type=int, default=None, metavar="SECONDS",
+        help="Kill the worker after this many seconds (default: gate_timeout_sec, else 1800). A timeout is a failure.",
+    )
     s = chain_json(sub.add_parser("gate", help="Run spec hash check, gates, and plugins."))
     s = chain_json(sub.add_parser("seed", help="SEED -> SCAN."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
@@ -4491,6 +4723,7 @@ COMMANDS = {
     "doctor": cmd_doctor,
     "next": cmd_next,
     "advance": cmd_advance,
+    "run-worker": cmd_run_worker,
     "gate": cmd_gate,
     "seed": cmd_seed,
     "choose": cmd_choose,

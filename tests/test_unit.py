@@ -591,6 +591,12 @@ class TestDefaultConfig(unittest.TestCase):
             loops.DEFAULT_CONFIG["worker_constraints"],
         )
 
+    def test_worker_runner_defaults_to_subagent(self):
+        # Headless worker execution is optional and OFF by default: the shipped
+        # value means "dispatch a sub-session", exactly as before.
+        self.assertEqual(loops.DEFAULT_CONFIG["worker_runner"], "subagent")
+        self.assertFalse(loops.worker_runner_configured(loops.DEFAULT_CONFIG))
+
 
 class TestNextJsonShape(unittest.TestCase):
     """Lightweight shape checks on compute_question using real artifact text."""
