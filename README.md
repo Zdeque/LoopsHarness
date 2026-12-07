@@ -57,10 +57,11 @@ git init && git add -A && git commit -m "start"   # the scope check needs git
 
 Then hand the first steps to your agent. On Devin CLI/Desktop, `/loops` is already installed and will:
 
-1. **Interview you for the seed** — what do you want to build, who is it for, how will you know it worked, hard constraints — then draft `00_seed.md` from your answers for you to correct and approve. No staring at a blank template.
-2. **Propose your gate commands** — it inspects your stack (`package.json`, `pyproject.toml`, `Makefile`) and suggests concrete lint/test/build entries for `config.json`, which you confirm before they're written.
+1. **Interview you for the core, once** — what is this project about, what does it solve, and what lies at its innermost ring: the part that survives every cut. It challenges your answers ("if this were removed, is the project still itself?"), extracts the *why* of every inspiration, and drafts `.loops/core.md` + `.loops/core.json` — the open reference every worker reads before anything, so agents stop guessing and assumptions shrink.
+2. **Interview you for the loop's seed** — shorter: what *this* loop cuts toward the core, who it's for, how you'll know it worked. It drafts `00_seed.md` for you to correct and approve.
+3. **Propose your gate commands** — it inspects your stack (`package.json`, `pyproject.toml`, `Makefile`) and suggests concrete lint/test/build entries for `config.json`, which you confirm before they're written.
 
-You review and approve both; the agent only types. On any other platform the same flow is in the `AGENTS.md` protocol — or drive it manually with `python .loops/loops.py next`, editing the seed yourself.
+You review and approve all three; the agent only types. On any other platform the same flow is in the `AGENTS.md` protocol — or drive it manually with `python .loops/loops.py next`, writing the core and seed yourself.
 
 Re-running the installer is safe: it refreshes the tooling, keeps your config, artifacts and history, and updates its managed block inside your `AGENTS.md` in place.
 

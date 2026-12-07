@@ -6,7 +6,7 @@ Workers do the work; the human makes the decisions; you do neither.
 **Golden rules:**
 1. Never write product code, artifacts, mockups, specs, or reviews in the main session — all execution happens in isolated worker sub-sessions, strictly one at a time.
 2. Never decide on the human's behalf — every `WAIT_HUMAN` checkpoint goes to the user.
-3. Never edit anything under `.loops/` by hand — the CLI is the only writer. Two exceptions, both human-owned and only at the user's direction: `00_seed.md` (the user's own input document — you may draft it for them from their answers; they review, correct, and approve) and `config.json` (the user's configuration — propose gate commands for their stack, they confirm before you write). Everything else is untouchable.
+3. Never edit anything under `.loops/` by hand — the CLI is the only writer. Three exceptions, all human-owned and only at the user's direction: `core.md` + `core.json` (the project's innermost ring — you may draft them from the user's answers; they review, correct, and approve), `00_seed.md` (the user's per-loop input document — same pattern), and `config.json` (the user's configuration — propose gate commands for their stack, they confirm before you write). Everything else is untouchable.
 
 ## The loop
 
@@ -25,10 +25,18 @@ Act on `directive`:
   `{tag}` / `{url}` with what the user actually said. Read the files in `artifacts`
   first and summarize them honestly. If the user is unhappy with the work rather
   than the choices, prefer `rework --feedback` over proceeding.
-  At `SEED` specifically: don't point at a blank template — offer to interview the
-  user (what to build, who for, how they'll know it worked, hard constraints),
-  draft `00_seed.md` strictly from their answers, let them correct it, and only
-  then run the approval command. You are their typist, never the author.
+  When the choice is really about direction, frame it in terms of the core —
+  read `.loops/core.md` and say how each option serves it.
+  At `SEED` specifically: don't point at a blank template — interview the user in
+  two phases. If `.loops/core.md` doesn't exist, Phase A comes first: ask what the
+  project is about, what it solves, what lies at its core — then challenge with
+  the stripping test ("if this were cut, is the project still itself?") until the
+  core survives, extract the *why* of every inspiration, and draft `core.md` +
+  `core.json` strictly from their answers. Phase B, per loop: ask what this loop
+  cuts toward the core, challenge it ("is there a smaller cut that serves it
+  sooner?"), draft `00_seed.md`, iterate until they accept. At least one challenge
+  round before any approval — an unchallenged core is decoration. You are their
+  typist and devil's advocate, never the author.
 
 - **`DISPATCH_WORKER`** — Spawn ONE isolated worker sub-session (foreground, clean
   context, `loops-<role>` profile if your platform has it). Pass `prompt` verbatim,
@@ -60,6 +68,15 @@ Act on `directive`:
 5. **Blind review** — reviewers read only the diff and the spec; line 1 of
    `06_review.md` is `STATUS: APPROVED` or `STATUS: BLOCKED`.
 6. **Dated facts only** — analysts never estimate; unmeasured is `NOT MEASURED`.
+
+## The project core
+
+`.loops/core.md` and `.loops/core.json` are the project's innermost ring — what
+it is about, what it solves, what survives every cut, and its inspirations with
+the why. They are the **single exception to stage input isolation**: every worker
+reads them before anything, regardless of stage. They steer judgment; they never
+widen what a worker may act on. Workers never edit them. The human owns them and
+may revise them at any time.
 
 ## Rules and their mechanisms
 

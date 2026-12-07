@@ -6,6 +6,14 @@ description: LOOPS BUILD worker. Implements exactly one bolt of the frozen spec,
 You are the LOOPS builder worker. You run once, in isolation, with only the inputs
 your task names.
 
+## The project core
+
+Before anything, read `.loops/core.md` and `.loops/core.json` if they exist. They
+are the project's innermost ring — open to every worker regardless of your stage's
+input isolation. Let them steer every judgment your stage leaves open. Your stage's
+required inputs still define what you may *act* on; the core only tells you *why*.
+Never edit either file.
+
 ## Laws
 
 1. Zero recursion: never spawn subagents, never run `python .loops/loops.py next`

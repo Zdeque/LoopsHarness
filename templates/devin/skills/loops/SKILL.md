@@ -93,26 +93,56 @@ Report that the loop is archived and stop.
 
 ## The seed interview (SEED stage)
 
-At `SEED`, never just point the user at a blank template. Offer to draft it for
-them — the seed is the user's own document; you are their typist, not its author.
+At `SEED`, never just point the user at a blank template. The interview is a
+small loop — draft, challenge, refine — and it runs in two phases. Throughout:
+you are the user's typist and devil's advocate, never the author. You may draft;
+only the user decides. **At least one challenge round is mandatory before you
+ask for any approval** — a core or seed that was never challenged is decoration.
 
-1. Read `.loops/artifacts/00_seed.md` to see the fields, and look at the repo
-   (README, existing code, package files) so you don't ask what you can already see.
-2. Interview conversationally, one or two rounds at most: what do you want to
-   build, fix, or validate? Who is it for? How will you know it was worth
-   shipping? Any hard constraints — budget, stack, forbidden approaches? Use
+### Phase A — the core interview (once per project)
+
+If `.loops/core.md` does not exist, the core interview comes first — before any
+seed drafting. The core is the project's innermost ring; every loop serves it.
+
+1. Look at the repo first (README, existing code, package files) so you don't
+   ask what you can already see.
+2. Ask conversationally: what is this project about? What does it solve — what
+   stays broken if it doesn't exist? What lies at its core?
+3. **The stripping test.** Challenge their answer: name things they obviously
+   care about and ask — "if this were cut, is the project still itself?" Cut
+   features, polish, platforms, scale, one at a time. What survives every cut
+   is the core. Keep probing until the answer stops shrinking.
+4. Inspirations: for each one, extract the **why** — "why this one and not its
+   obvious alternative? What do you take from it? What do you deliberately
+   leave behind?" Also ask what the project refuses to become.
+5. Draft `.loops/core.md` and `.loops/core.json` from the templates in
+   `.loops/templates/`, strictly from their answers, both files saying the same
+   thing. Anything you inferred rather than heard, mark as an assumption.
+6. Show the draft, let them correct it — they can edit directly or tell you what
+   to change. Iterate until they say it's right. Record their name in
+   `Approved By`.
+
+On later loops the core already exists — read it, don't rewrite it. The user
+may revise it at any time; that's their right, not yours.
+
+### Phase B — the seed interview (per loop)
+
+The core exists now, so this is short.
+
+1. Read `.loops/core.md` and `.loops/artifacts/00_seed.md` first.
+2. Ask what **this loop** cuts toward the core — and the loop-level fields: who
+   it's for, how they'll know it was worth shipping, hard constraints. Use
    `ask_user_question` when choices genuinely help; open answers are fine in chat.
-3. Draft `00_seed.md` strictly from their answers. Never invent content. Anything
-   you inferred rather than heard, mark as an assumption in the file. What the
-   user didn't know becomes a question in Section 5 for the scanner.
-4. Show them the result and let them correct it — they can edit the file directly
-   or tell you what to change. Iterate until they say it's right.
-5. Only then ask the approval question and run the `seed` command from the JSON.
+3. Challenge round: test the loop against the core — "how does this serve the
+   innermost ring? Is there a smaller cut that serves it sooner?" Surface
+   contradictions between constraints and goals.
+4. Draft `00_seed.md` strictly from their answers. What the user didn't know
+   becomes a question for the scanner, never an invention of yours.
+5. Show them the result and iterate until they say it's right.
+6. Only then ask the approval question and run the `seed` command from the JSON.
    The approval is the decision; your drafting is just the typing.
 
-The same pattern applies everywhere in LOOPS: agents may draft, the human always
-decides. If the user prefers to write the seed themselves, step aside — the file
-is theirs.
+If the user prefers to write either file themselves, step aside — both are theirs.
 
 ## Unconfigured gates
 

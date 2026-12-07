@@ -77,6 +77,12 @@ def refresh_tooling(target):
     if style_src.exists():
         copy_file(style_src, target / ".loops" / "templates" / "style_guide.md", overwrite=True)
 
+    # core.md / core.json -> .loops/templates/ (always refreshed)
+    for name in ("core.md", "core.json"):
+        src = TEMPLATES_DIR / name
+        if src.exists():
+            copy_file(src, target / ".loops" / "templates" / name, overwrite=True)
+
 
 def write_config(target, force):
     """Write config.json from DEFAULT_CONFIG, only when missing or --force."""
