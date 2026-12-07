@@ -176,11 +176,7 @@ Installed with `--platform devin` (the default), you also get:
 | `rework --feedback …` | send work back to its worker |
 | `doctor` | workspace health report |
 
-## Development
+## Notes
 
-```bash
-python -m unittest discover -s tests -v    # 134 tests
-python scripts/mutation_check.py           # 8 mutations, all must die
-```
-
-The suite covers the full multi-loop flow, one guard test per safeguard, pure-function units, installer behavior, the hook guard, and the web plugin (against a fake Playwright). The mutation checker confirms the tests genuinely catch inverted hash checks, disabled guards, removed scope enforcement, and friends. CI runs the matrix ubuntu/macos/windows × Python 3.10/3.12/3.14.
+- Standard library only in `core/`, `install.py` and `core/hooks/` — nothing to vendor, nothing to upgrade, nothing to break.
+- Supports Python 3.10+ on Linux, macOS, and Windows.
