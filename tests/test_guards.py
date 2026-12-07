@@ -9,7 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.test_loops_flow import LoopsTestCase, load_state, write_state
+from tests.test_loops_flow import LoopsTestCase, load_state, write_state, write_state_polled
 
 
 class TestGuards(LoopsTestCase):
@@ -19,7 +19,8 @@ class TestGuards(LoopsTestCase):
     def test_unchanged_from_template_blocks_advance(self):
         # SCAN advance without filling 01_sinais.md
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
+        self.must("next")  # observe SCAN so the artifact check is what refuses
         r = self.run_cmd("advance")
         self.assertEqual(r.returncode, 1)
         self.assertIn("unchanged from template", r.stderr)
@@ -27,20 +28,21 @@ class TestGuards(LoopsTestCase):
     def test_stale_baseline_blocks_advance(self):
         # re-advance without changing the artifact since the stage was entered
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")  # SCAN -> CHOOSE_SCOPE
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")  # SCAN -> CHOOSE_SCOPE
+        self.must_mutate("choose", "--option", "A")
         # rewrite 02_prototype_log once and advance; then try advancing again
         # from a manually reset PROTOTYPE stage without new changes
         self.fill_prototype_log()
-        self.must("advance")  # -> PROTO_CHECK
+        self.must_mutate("advance")  # -> PROTO_CHECK
         # force back to PROTOTYPE with the same file contents as baseline
         st = load_state(self.target)
         st["stage"] = "PROTO_CHECK"
-        write_state(self.target, st)
+        write_state_polled(self.target, st)
         # proto refine re-enters PROTOTYPE, recording current file as baseline
-        self.must("proto", "--action", "refine", "--notes", "x")
+        self.must_mutate("proto", "--action", "refine", "--notes", "x")
+        self.must("next")  # observe the transition before asserting the baseline check
         r = self.run_cmd("advance")  # nothing changed since re-entry
         self.assertEqual(r.returncode, 1)
         self.assertIn("unchanged since", r.stderr + r.stdout, r.stderr + r.stdout)
@@ -48,7 +50,9 @@ class TestGuards(LoopsTestCase):
     # --- wrong-stage commands ---------------------------------------------
 
     def test_wrong_stage_commands(self):
-        # fresh install is at SEED
+        # fresh install is at SEED. Poll first: the stale-state guard runs
+        # before the stage guard, and this test is about the stage guard.
+        self.must("next")
         cases = [
             (("choose", "--option", "A"), "invalid in stage"),
             (("proto", "--action", "lock"), "invalid in stage"),
@@ -66,6 +70,7 @@ class TestGuards(LoopsTestCase):
             self.assertIn(needle, r.stderr, f"{args}: {r.stderr!r}")
 
     def test_advance_wrong_stage(self):
+        self.must("next")  # observe SEED so the stage guard is what refuses
         r = self.run_cmd("advance")  # SEED is not an advance stage
         self.assertEqual(r.returncode, 1)
         self.assertIn("invalid in stage", r.stderr)
@@ -74,9 +79,10 @@ class TestGuards(LoopsTestCase):
 
     def test_bad_choose_option(self):
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
+        self.must_mutate("advance")
+        self.must("next")  # observe the transition before asserting the option error
         r = self.run_cmd("choose", "--option", "Z")
         self.assertEqual(r.returncode, 1)
         self.assertIn("not found", r.stderr)
@@ -87,10 +93,10 @@ class TestGuards(LoopsTestCase):
 
     def test_prototype_requires_files(self):
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")
+        self.must_mutate("choose", "--option", "A")
         # fill the log but write NO files in the prototype sandbox
         text = self._seeded_template("02_prototype_log.md") + "\n" + self._marker() + "\n"
         self.write_artifact("02_prototype_log.md", text)
@@ -98,6 +104,7 @@ class TestGuards(LoopsTestCase):
         if sandbox.exists():
             for p in list(sandbox.iterdir()):
                 p.unlink()
+        self.must("next")  # observe the transition before asserting the file requirement
         r = self.run_cmd("advance")
         self.assertEqual(r.returncode, 1)
         self.assertIn("prototype", r.stderr.lower())
@@ -106,10 +113,11 @@ class TestGuards(LoopsTestCase):
 
     def test_review_pending_blocks_advance(self):
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         # leave 06_review.md at STATUS: PENDING (template default)
         text = self._seeded_template("06_review.md") + "\n" + self._marker() + "\n"
         self.write_artifact("06_review.md", text)
+        self.must("next")  # observe the transition before asserting the review gate
         r = self.run_cmd("advance")
         self.assertEqual(r.returncode, 1)
         self.assertIn("PENDING", r.stderr)
@@ -121,7 +129,7 @@ class TestGuards(LoopsTestCase):
         hist.mkdir(parents=True)
         st = load_state(self.target)
         st["stage"] = "CLOSE_LOOP"
-        write_state(self.target, st)
+        write_state_polled(self.target, st)
         r = self.run_cmd("close-loop")
         self.assertEqual(r.returncode, 1)
         self.assertIn("already exists", r.stderr)
@@ -129,6 +137,7 @@ class TestGuards(LoopsTestCase):
     # --- reset-breaker when not tripped -------------------------------------
 
     def test_reset_breaker_not_tripped(self):
+        self.must("next")  # observe the state before asserting the breaker check
         r = self.run_cmd("reset-breaker")
         self.assertEqual(r.returncode, 1)
         self.assertIn("not tripped", r.stderr)
@@ -204,13 +213,14 @@ class TestGuards(LoopsTestCase):
     def test_in_scope_dir_entry_passes(self):
         # bolt 2 allows src/feature/ as a dir entry
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.must_mutate("advance")
         self.commit_all("bolt1")
-        self.must("next-bolt")
+        self.must_mutate("next-bolt")
         self.fill_bolt(2)  # writes only src/feature/__init__.py
-        self.must("advance")
+        self.must_mutate("advance")
+        self.must("next")  # observe GATE before running the gate
         r = self.run_cmd("gate")
         self.assertEqual(r.returncode, 0, f"in-scope dir entry should pass: {r.stderr}")
 
@@ -221,16 +231,17 @@ class TestGuards(LoopsTestCase):
         import shutil as sh
         sh.rmtree(self.target / ".git")
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("advance")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")
+        self.must_mutate("advance")
+        self.must("next")  # observe SPEC_APPROVAL before asserting the git check
         r = self.run_cmd("approve-spec")
         self.assertEqual(r.returncode, 1)
         self.assertIn("git", r.stderr.lower())
@@ -263,7 +274,7 @@ class TestGuards(LoopsTestCase):
 
     def test_gate_logs_written_per_attempt(self):
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         evdir = self.target / ".loops" / "artifacts" / "evidence" / "bolt_01"
         self.assertTrue(evdir.exists(), "evidence attempt dir should exist")
         attempt = evdir / "attempt_01"
@@ -298,7 +309,7 @@ class TestGuards(LoopsTestCase):
         ]
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         self.goto_build()
-        self.must("gate")  # must pass; plugin is disabled
+        self.must_mutate("gate")  # must pass; plugin is disabled
 
     # --- spec digest lines -------------------------------------------------------------
 
@@ -317,7 +328,7 @@ class TestGuards(LoopsTestCase):
         # the passing gate moved the stage on; reset it to GATE for the tamper check
         st = load_state(self.target)
         st["stage"] = "GATE"
-        write_state(self.target, st)
+        write_state_polled(self.target, st)
         # now a real edit
         spec.write_text(edited + "\nsneaky change\n", encoding="utf-8")
         r = self.run_cmd("gate")
@@ -376,13 +387,13 @@ class TestGuards(LoopsTestCase):
 
     def test_subjective_ac_word_blocks_advance(self):
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("advance")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
         spec = self.target / ".loops" / "artifacts" / "04_spec.md"
@@ -390,13 +401,14 @@ class TestGuards(LoopsTestCase):
         text = text.replace("Core module initializes and exits with code `0`.",
                             "Core module is fast and initializes.")
         spec.write_text(text, encoding="utf-8")
+        self.must("next")  # observe SPEC so the spec lint is what refuses
         r = self.run_cmd("advance")
         self.assertEqual(r.returncode, 1)
         self.assertIn("fast", r.stderr)
 
     def test_too_many_open_questions_blocks_scan(self):
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         text = self._seeded_template("01_sinais.md")
         text = text.replace("### Option A: `<Short Candidate Title>`", "### Option A: `First`")
         text = text.replace("### Option B: `<Short Candidate Title>`", "### Option B: `Second`")
@@ -413,6 +425,7 @@ class TestGuards(LoopsTestCase):
                       r"\g<1>" + six_qs + "\n", text, count=1)
         text += "\n" + self._marker() + "\n"
         self.write_artifact("01_sinais.md", text)
+        self.must("next")  # observe SCAN so the open-questions check is what refuses
         r = self.run_cmd("advance")
         self.assertEqual(r.returncode, 1)
         self.assertIn("Open Questions", r.stderr)
@@ -420,20 +433,21 @@ class TestGuards(LoopsTestCase):
     def test_undated_metric_blocks_measure(self):
         # drive to MEASURE
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.must_mutate("advance")
         self.commit_all("bolt1")
-        self.must("finish-build")
+        self.must_mutate("finish-build")
         self.fill_release()
-        self.must("advance")
-        self.must("confirm-deploy", "--tag", "v1")
+        self.must_mutate("advance")
+        self.must_mutate("confirm-deploy", "--tag", "v1")
         # fill 08 with an undated metric: replace NOT MEASURED with a bare figure
         text = self._seeded_template("08_medicoes.md")
         text = text.replace("`NOT MEASURED` *(or exact figure)*", "`42`", 1)
         text += "\n" + self._marker() + "\n"
         self.write_artifact("08_medicoes.md", text)
         self.fill_next_loop()
+        self.must("next")  # observe MEASURE so the metric lint is what refuses
         r = self.run_cmd("advance")
         self.assertEqual(r.returncode, 1)
         self.assertIn("date", r.stderr.lower())
@@ -480,17 +494,17 @@ class TestGuards(LoopsTestCase):
     def test_rework_routes_and_feedback_in_prompt(self):
         # SPEC_APPROVAL -> SPEC
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("advance")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")  # SPEC -> SPEC_APPROVAL
-        self.must("rework", "--feedback", "ACs too weak")
+        self.must_mutate("advance")  # SPEC -> SPEC_APPROVAL
+        self.must_mutate("rework", "--feedback", "ACs too weak")
         state = load_state(self.target)
         self.assertEqual(state["stage"], "SPEC")
         r = self.run_cmd("next")
@@ -498,27 +512,28 @@ class TestGuards(LoopsTestCase):
         # feedback cleared after approve-spec path: rewrite spec, advance, approve
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")
-        self.must("approve-spec")
+        self.must_mutate("advance")
+        self.must_mutate("approve-spec")
         fb = self.target / ".loops" / "artifacts" / "human_feedback.md"
         self.assertFalse(fb.exists(), "feedback must be cleared on approve-spec")
 
     def test_rework_deploy_confirm_routes_to_publish(self):
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.must_mutate("advance")
         self.commit_all("b1")
-        self.must("finish-build")
+        self.must_mutate("finish-build")
         self.fill_release()
-        self.must("advance")  # -> DEPLOY_CONFIRM
-        self.must("rework", "--feedback", "runbook misses rollback")
+        self.must_mutate("advance")  # -> DEPLOY_CONFIRM
+        self.must_mutate("rework", "--feedback", "runbook misses rollback")
         state = load_state(self.target)
         self.assertEqual(state["stage"], "PUBLISH")
         r = self.run_cmd("next")
         self.assertIn("runbook misses rollback", r.stdout)
 
     def test_rework_invalid_stage(self):
+        self.must("next")  # observe SEED so the stage guard is what refuses
         r = self.run_cmd("rework", "--feedback", "x")
         self.assertEqual(r.returncode, 1)
         self.assertIn("invalid in stage", r.stderr)
@@ -526,7 +541,7 @@ class TestGuards(LoopsTestCase):
     def test_rework_requires_feedback(self):
         st = load_state(self.target)
         st["stage"] = "SPEC_APPROVAL"
-        write_state(self.target, st)
+        write_state_polled(self.target, st)
         r = self.run_cmd("rework", "--feedback", "   ")
         self.assertEqual(r.returncode, 1)
         self.assertIn("feedback", r.stderr.lower())

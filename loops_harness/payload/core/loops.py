@@ -66,6 +66,12 @@ DEFAULT_STATE = {
     "updated_at": "",
     "bolt_base": "",
     "baseline": {},
+    # Monotonic state versioning. state_version bumps on every save_state;
+    # last_polled_version records the version the orchestrator last observed
+    # (`next`, or a chained directive). A fresh workspace starts unpolled (0),
+    # so the first `next` is required before anything may mutate state.
+    "state_version": 1,
+    "last_polled_version": 0,
 }
 
 ARTIFACT_FILES = [
@@ -836,24 +842,85 @@ def load_state(ws):
         die(f"state.json not found at {ws.state_path}. Run 'init' first.", EXIT_FAIL)
     except json.JSONDecodeError as exc:
         die(f"state.json is corrupt: {exc}", EXIT_FAIL)
+    # Backward compatibility: a workspace written before state versioning has
+    # no version fields. Detect that BEFORE the DEFAULT_STATE fill below — once
+    # the fill has run, a legacy file is indistinguishable from a fresh one.
+    # A legacy workspace initializes both to 1 (equal, so upgrading never
+    # punishes a live session with a stale-state refusal); a fresh `init` keeps
+    # last_polled_version 0 from DEFAULT_STATE, so its first `next` is required.
+    legacy = "last_polled_version" not in state
     # Migration: fill missing keys from DEFAULT_STATE (B9).
     changed = False
     for k, v in DEFAULT_STATE.items():
         if k not in state:
             state[k] = v
             changed = True
+    # A field that is present but unusable (truncated by an editor, say) is
+    # repaired the same way as an absent one: the pair is meaningless unless
+    # both are integers, and a corrupt pair must never wedge every command.
+    if not isinstance(state.get("state_version"), int) or not isinstance(
+        state.get("last_polled_version"), int
+    ):
+        legacy = True
+    if legacy:
+        state["state_version"] = 1
+        state["last_polled_version"] = 1
+        changed = True
     if changed:
-        save_state(ws, state)
+        # The migration is not a transition: write the file directly so the
+        # version counter is never bumped by filling in missing keys.
+        _persist_state(ws, state)
     return state
 
 
-def save_state(ws, state):
+def _persist_state(ws, state):
+    """Write state.json without bumping state_version.
+
+    Used where a save must not count as a state transition: the load-time
+    migration, and recording `last_polled_version` after a chained directive.
+    """
     state["updated_at"] = now_iso()
     tmp = ws.state_path.with_suffix(".json.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=2, sort_keys=True)
         fh.write("\n")
     os.replace(tmp, ws.state_path)
+
+
+def save_state(ws, state):
+    """Persist a state mutation and advance the monotonic state_version.
+
+    Every command that mutates state saves exactly once, so one command is
+    exactly one increment.
+    """
+    state["state_version"] = state.get("state_version", 0) + 1
+    _persist_state(ws, state)
+
+
+def mark_polled(ws, state):
+    """Record that the orchestrator has observed the current state.
+
+    Persists without bumping state_version: observing is not a transition.
+    """
+    state["last_polled_version"] = state.get("state_version", 1)
+    _persist_state(ws, state)
+
+
+def require_fresh_poll(ws, state):
+    """Refuse to mutate state the orchestrator has not observed.
+
+    `next` (and a chained directive) records last_polled_version; a plain
+    mutating command does not. So two transitions back-to-back — or a step
+    invented after a failure — are refused until the orchestrator polls again.
+    """
+    version = state.get("state_version", 1)
+    polled = state.get("last_polled_version", 0)
+    if polled != version:
+        die(
+            f"STALE_STATE: state_version is {version} (last polled {polled}). "
+            "Run 'python .loops/loops.py next --json' before mutating state.",
+            EXIT_FAIL,
+        )
 
 
 def load_config(ws):
@@ -2026,6 +2093,11 @@ def cmd_core(ws, args):
     if getattr(args, "render_md", False):
         # --render-md writes the human-owned core files: refused in worker mode.
         check_worker_guard()
+        # The stamp is a state-visible human decision, so it obeys the same
+        # stale-state rule as every other mutating command. A workspace with no
+        # state.json at all still renders: load_state is skipped there.
+        if ws.state_path.exists():
+            require_fresh_poll(ws, load_state(ws))
         cfg = load_config(ws)
         approver = require_approver(ws, args, cfg)
         if not ws.core_json_path.exists():
@@ -2531,8 +2603,13 @@ def cmd_next(ws, args):
     text = _next_text(ws, state, cfg)
     if getattr(args, "json", False):
         payload = build_next_json(ws, state, cfg, text)
+        # The orchestrator has now observed this exact state: re-arm mutation.
+        # Persisted without a bump (observing is not a transition) and after the
+        # payload is built, so the payload never reflects the bookkeeping.
+        mark_polled(ws, state)
         print(json.dumps(payload, indent=2))
         return
+    mark_polled(ws, state)
     print(text)
 
 
@@ -2595,11 +2672,26 @@ def emit_chained(ws, state, cfg, text_msg):
                 print(f"Next: {summary}")
     except (Exception, SystemExit):
         return
+    # The orchestrator received the next step in-band, so it has observed the
+    # current state: record the poll WITHOUT bumping state_version (observing
+    # is not a transition). This is what keeps chaining usable — without it the
+    # very next command would be refused as stale. Written after the directive
+    # is printed so a printing failure never leaves the poll recorded for a
+    # directive the orchestrator never saw.
+    #
+    # A command without --json has NOT been given the directive: there the poll
+    # stays where it is, so the next mutating command must wait for `next`.
+    if state is not None and as_json:
+        try:
+            mark_polled(ws, state)
+        except (Exception, SystemExit):
+            return
 
 
 def cmd_seed(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"SEED"}, "seed")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
@@ -2637,6 +2729,7 @@ def cmd_seed(ws, args):
 def cmd_choose(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"CHOOSE_SCOPE"}, "choose")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
@@ -2711,6 +2804,7 @@ def _append_proto_row(text, section, round_n, trigger, notes, ts):
 def cmd_proto(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"PROTO_CHECK"}, "proto")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
@@ -2792,6 +2886,7 @@ def cmd_proto(ws, args):
 def cmd_approve_spec(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"SPEC_APPROVAL"}, "approve-spec")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
@@ -2854,6 +2949,7 @@ def cmd_approve_spec(ws, args):
 def cmd_advance(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, ADVANCE_STAGES, "advance")
     require_breaker_clear(state, "advance")
     stage = state["stage"]
@@ -3224,6 +3320,7 @@ def _next_attempt_dir(ws, bolt):
 def cmd_gate(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"GATE"}, "gate")
     cfg = load_config(ws)
     loop = state["loop"]
@@ -3607,6 +3704,7 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
 def cmd_next_bolt(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"BOLT_CHECK"}, "next-bolt")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
@@ -3644,6 +3742,7 @@ def cmd_next_bolt(ws, args):
 def cmd_steer(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     if state["stage"] not in {"BOLT_CHECK"} and not state.get("circuit_broken"):
         die(
             f"command 'steer' is invalid in stage {state['stage']}. "
@@ -3679,6 +3778,7 @@ def cmd_steer(ws, args):
 def cmd_finish_build(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"BOLT_CHECK"}, "finish-build")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
@@ -3706,6 +3806,7 @@ def cmd_finish_build(ws, args):
 def cmd_reset_breaker(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     if not state.get("circuit_broken"):
         die("reset-breaker: circuit breaker is not tripped.", EXIT_FAIL)
     cfg = load_config(ws)
@@ -3730,6 +3831,7 @@ REWORK_ROUTES = {
 def cmd_rework(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     stage = state["stage"]
     if stage not in REWORK_ROUTES:
         allowed = ", ".join(sorted(REWORK_ROUTES))
@@ -3754,6 +3856,7 @@ def cmd_rework(ws, args):
 def cmd_confirm_deploy(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"DEPLOY_CONFIRM"}, "confirm-deploy")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
@@ -3786,6 +3889,7 @@ def cmd_confirm_deploy(ws, args):
 def cmd_close_loop(ws, args):
     check_worker_guard()
     state = load_state(ws)
+    require_fresh_poll(ws, state)
     require_stage(state, {"CLOSE_LOOP"}, "close-loop")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)

@@ -64,6 +64,18 @@ def write_state(target, state):
         fh.write("\n")
 
 
+def write_state_polled(target, state):
+    """Hand-edit state.json the way the machine would, keeping it non-stale.
+
+    State versioning refuses a mutation the orchestrator has not observed
+    (`last_polled_version != state_version`). Tests that fabricate a stage must
+    also record the poll, exactly as `next` would, so the fabricated state is
+    legitimately reachable instead of tripping the stale-state guard.
+    """
+    state["last_polled_version"] = state.get("state_version", 1)
+    write_state(target, state)
+
+
 class LoopsTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -135,6 +147,25 @@ class LoopsTestCase(unittest.TestCase):
             )
         return r
 
+    def must_mutate(self, *args, env_extra=None):
+        """Run a state-mutating command the way an orchestrator does: poll, then act.
+
+        A mutating command without `--json` does not record a poll (the
+        orchestrator has not seen the new state), so the next mutation must
+        wait for `next`. Passing `--json` already records the poll.
+        """
+        if "--json" not in args:
+            self.must("next")
+        return self.must(*args, env_extra=env_extra)
+
+    def mutate_sequence(self, *calls):
+        """Run several mutating commands, polling before each (or chaining).
+
+        Each element is a tuple of command arguments.
+        """
+        for call in calls:
+            self.must_mutate(*call)
+
     # --- artifact writers (start from the SEEDED real template text) --------
 
     def _seeded_template(self, name):
@@ -194,6 +225,8 @@ class LoopsTestCase(unittest.TestCase):
         }
         core_json = self.target / ".loops" / "core.json"
         core_json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        # A fresh workspace is unpolled: poll once so the render is reachable.
+        self.must("next")
         self.must("core", "--render-md", "--approved-by", "Test Human")
         self.must("core", "--check")
 
@@ -373,19 +406,22 @@ class LoopsTestCase(unittest.TestCase):
     def goto_build(self):
         """Drive SEED -> BUILD (bolt 1) via the happy path, returning state."""
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")  # SCAN -> CHOOSE_SCOPE
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")  # SCAN -> CHOOSE_SCOPE
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")  # PROTOTYPE -> PROTO_CHECK
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("advance")  # PROTOTYPE -> PROTO_CHECK
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")  # SPEC -> SPEC_APPROVAL
-        self.must("approve-spec")
+        self.must_mutate("advance")  # SPEC -> SPEC_APPROVAL
+        self.must_mutate("approve-spec")
         self.fill_bolt(1)
-        self.must("advance")  # BUILD -> GATE
+        self.must_mutate("advance")  # BUILD -> GATE
+        # A plain mutation leaves the orchestrator unpolled. Poll once here so
+        # callers start from an observed GATE — the reachable orchestrator state.
+        self.must("next")
         return load_state(self.target)
 
     def assert_no_set_field_warnings(self):
@@ -412,24 +448,26 @@ class TestLoopsFlow(LoopsTestCase):
         )
 
         # Drive SEED -> SPEC_APPROVAL with artifact assertions along the way.
+        # must_mutate polls (`next`) before each plain mutation: state versioning
+        # refuses a mutation the orchestrator has not observed.
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")  # SCAN -> CHOOSE_SCOPE
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")  # SCAN -> CHOOSE_SCOPE
+        self.must_mutate("choose", "--option", "A")
         # 01_sinais Section 5 contains **Selected Option:** `Option A`
         sinais = (self.target / ".loops" / "artifacts" / "01_sinais.md").read_text(encoding="utf-8")
         self.assertIn("**Selected Option:** `Option A`", sinais)
         self.fill_prototype_log()
-        self.must("advance")  # PROTOTYPE -> PROTO_CHECK
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("advance")  # PROTOTYPE -> PROTO_CHECK
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         # 02 log contains **Decision:** `LOCKED`
         proto_log = (self.target / ".loops" / "artifacts" / "02_prototype_log.md").read_text(encoding="utf-8")
         self.assertIn("**Decision:** `LOCKED`", proto_log)
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")  # SPEC -> SPEC_APPROVAL
-        self.must("approve-spec")
+        self.must_mutate("advance")  # SPEC -> SPEC_APPROVAL
+        self.must_mutate("approve-spec")
         state = load_state(self.target)
         # 04_spec contains both digest lines with the state spec_hash
         spec = (self.target / ".loops" / "artifacts" / "04_spec.md").read_text(encoding="utf-8")
@@ -437,11 +475,11 @@ class TestLoopsFlow(LoopsTestCase):
         self.assertIn(f"**Spec SHA-256 Digest:** `{state['spec_hash']}`", spec)
         self.fill_bolt(1)
         # next in BUILD contains DISPATCH_WORKER [BUILD] and the first default worker_constraint
-        self.must("advance")  # BUILD -> GATE
+        self.must_mutate("advance")  # BUILD -> GATE
         # back up to BUILD to inspect the BUILD prompt: set stage back to BUILD
         st = load_state(self.target)
         st["stage"] = "BUILD"
-        write_state(self.target, st)
+        write_state_polled(self.target, st)
         r = self.must("next")
         self.assertIn("DISPATCH_WORKER [BUILD]", r.stdout)
         self.assertIn(FIRST_DEFAULT_CONSTRAINT, r.stdout)
@@ -451,26 +489,26 @@ class TestLoopsFlow(LoopsTestCase):
         self.assertIn(CORE_ABOUT, r.stdout)
         # restore GATE for the rest of the flow
         st["stage"] = "GATE"
-        write_state(self.target, st)
+        write_state_polled(self.target, st)
 
         # GATE
-        self.must("gate")
+        self.must_mutate("gate")
         # REVIEW -> APPROVED
         self.fill_review("APPROVED")
-        self.must("advance")  # REVIEW -> BOLT_CHECK
+        self.must_mutate("advance")  # REVIEW -> BOLT_CHECK
         # finish-build
-        self.must("finish-build")  # BOLT_CHECK -> PUBLISH
+        self.must_mutate("finish-build")  # BOLT_CHECK -> PUBLISH
         self.fill_release()
-        self.must("advance")  # PUBLISH -> DEPLOY_CONFIRM
-        self.must("confirm-deploy", "--tag", "v0.1.0")
+        self.must_mutate("advance")  # PUBLISH -> DEPLOY_CONFIRM
+        self.must_mutate("confirm-deploy", "--tag", "v0.1.0")
         # 07 contains **Release Status:** `DEPLOYED` and the tag
         rel = (self.target / ".loops" / "artifacts" / "07_release.md").read_text(encoding="utf-8")
         self.assertIn("**Release Status:** `DEPLOYED`", rel)
         self.assertIn("`v0.1.0`", rel)
         self.fill_medicoes()
         self.fill_next_loop()
-        self.must("advance")  # MEASURE -> CLOSE_LOOP
-        self.must("close-loop", "--next")
+        self.must_mutate("advance")  # MEASURE -> CLOSE_LOOP
+        self.must_mutate("close-loop", "--next")
         state = load_state(self.target)
         self.assertEqual(state["loop"], 2)
         self.assertEqual(state["stage"], "SEED")
@@ -502,14 +540,14 @@ class TestLoopsFlow(LoopsTestCase):
     def test_fail_fast_refine_and_pivot(self):
         # drive to PROTO_CHECK
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")  # PROTOTYPE -> PROTO_CHECK
+        self.must_mutate("advance")  # PROTOTYPE -> PROTO_CHECK
         # refine
-        self.must("proto", "--action", "refine", "--notes", "try X")
+        self.must_mutate("proto", "--action", "refine", "--notes", "try X")
         state = load_state(self.target)
         self.assertEqual(state["proto_round"], 2)
         self.assertEqual(state["stage"], "PROTOTYPE")
@@ -518,9 +556,9 @@ class TestLoopsFlow(LoopsTestCase):
         self.assertIn("`REFINE`", log_text)
         # re-fill prototype log + file, advance to PROTO_CHECK again
         self.fill_prototype_log()
-        self.must("advance")
+        self.must_mutate("advance")
         # pivot
-        self.must("proto", "--action", "pivot", "--notes", "switch to Y")
+        self.must_mutate("proto", "--action", "pivot", "--notes", "switch to Y")
         state = load_state(self.target)
         self.assertEqual(state["proto_round"], 3)
         # 02 log gained a PIVOT row
@@ -535,31 +573,31 @@ class TestLoopsFlow(LoopsTestCase):
         self.assertEqual(list(sandbox.iterdir()), [], "sandbox should be empty after pivot")
         # then lock
         self.fill_prototype_log()
-        self.must("advance")
-        self.must("proto", "--action", "lock", "--variant", "Variant B")
+        self.must_mutate("advance")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant B")
         state = load_state(self.target)
         self.assertEqual(state["stage"], "SPEC")
         self.assert_no_set_field_warnings()
 
     def test_multi_bolt_and_human_steer(self):
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")  # -> BOLT_CHECK
+        self.must_mutate("advance")  # -> BOLT_CHECK
         # commit bolt 1's work so bolt 2's scope check only sees new work
         self.commit_all("bolt1")
         # next-bolt
-        self.must("next-bolt")
+        self.must_mutate("next-bolt")
         state = load_state(self.target)
         self.assertEqual(state["bolt"], 2)
         self.assertEqual(state["stage"], "BUILD")
         # fill bolt 2, advance, gate, review approved, then steer
         self.fill_bolt(2)
-        self.must("advance")
-        self.must("gate")
+        self.must_mutate("advance")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")  # -> BOLT_CHECK
-        self.must("steer", "--feedback", "tighten error handling")
+        self.must_mutate("advance")  # -> BOLT_CHECK
+        self.must_mutate("steer", "--feedback", "tighten error handling")
         state = load_state(self.target)
         self.assertEqual(state["stage"], "BUILD")
         fb = self.target / ".loops" / "artifacts" / "human_feedback.md"
@@ -604,22 +642,27 @@ class TestLoopsFlow(LoopsTestCase):
             json.dump(cfg, fh, indent=2, sort_keys=True)
             fh.write("\n")
         self.goto_build()
+        # A failing gate still mutates state (retries / routing to BUILD), so
+        # each attempt is an orchestrator step: poll, then run.
         # failure 1
+        self.must("next")
         self.run_cmd("gate")
         state = load_state(self.target)
         self.assertEqual(state["stage"], "BUILD")
         self.assertEqual(state["retries"], 1)
         self.assertFalse(state["circuit_broken"])
         self.fill_bolt(1)
-        self.must("advance")
+        self.must_mutate("advance")
         # failure 2
+        self.must("next")
         self.run_cmd("gate")
         state = load_state(self.target)
         self.assertEqual(state["retries"], 2)
         self.assertFalse(state["circuit_broken"])
         self.fill_bolt(1)
-        self.must("advance")
+        self.must_mutate("advance")
         # failure 3 -> breaker trips
+        self.must("next")
         r = self.run_cmd("gate")
         state = load_state(self.target)
         self.assertTrue(state["circuit_broken"], "circuit_broken should be true after 3rd failure")
@@ -627,7 +670,7 @@ class TestLoopsFlow(LoopsTestCase):
         # next prints CIRCUIT_BREAKER
         r = self.run_cmd("next")
         self.assertTrue(r.stdout.startswith("CIRCUIT_BREAKER"), f"expected CIRCUIT_BREAKER, got: {r.stdout!r}")
-        # reset-breaker
+        # reset-breaker (next above already polled the tripped state)
         self.must("reset-breaker")
         state = load_state(self.target)
         self.assertFalse(state["circuit_broken"])
@@ -639,10 +682,10 @@ class TestLoopsFlow(LoopsTestCase):
 
     def test_blind_review_blocked_routes_to_build(self):
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         # write STATUS: BLOCKED
         self.fill_review("BLOCKED")
-        self.must("advance")
+        self.must_mutate("advance")
         state = load_state(self.target)
         self.assertEqual(state["stage"], "BUILD")
         le = self.target / ".loops" / "artifacts" / "last_error.txt"
@@ -670,47 +713,47 @@ class TestLoopsFlow(LoopsTestCase):
     def test_full_second_loop_archives(self):
         # complete loop 1
         self.goto_build()
-        self.must("gate")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.must_mutate("advance")
         self.commit_all("bolt1")
-        self.must("finish-build")
+        self.must_mutate("finish-build")
         self.fill_release()
-        self.must("advance")
-        self.must("confirm-deploy", "--tag", "v1")
+        self.must_mutate("advance")
+        self.must_mutate("confirm-deploy", "--tag", "v1")
         self.fill_medicoes()
         self.fill_next_loop()
-        self.must("advance")
-        self.must("close-loop", "--next")
+        self.must_mutate("advance")
+        self.must_mutate("close-loop", "--next")
         self.assertTrue((self.target / ".loops" / "history" / "loop_01" / "04_spec.md").exists())
         # complete loop 2 as well (helpers write loop_01 paths in prototypes; the
         # artifact templates are re-seeded for loop 2 so text fills still apply)
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
-        self.must("choose", "--option", "A")
+        self.must_mutate("advance")
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("advance")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")
-        self.must("approve-spec")
+        self.must_mutate("advance")
+        self.must_mutate("approve-spec")
         self.fill_bolt(1)
-        self.must("advance")
-        self.must("gate")
+        self.must_mutate("advance")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.must_mutate("advance")
         self.commit_all("loop2-bolt1")
-        self.must("finish-build")
+        self.must_mutate("finish-build")
         self.fill_release()
-        self.must("advance")
-        self.must("confirm-deploy", "--tag", "v2")
+        self.must_mutate("advance")
+        self.must_mutate("confirm-deploy", "--tag", "v2")
         self.fill_medicoes()
         self.fill_next_loop()
-        self.must("advance")
-        self.must("close-loop")
+        self.must_mutate("advance")
+        self.must_mutate("close-loop")
         state = load_state(self.target)
         self.assertEqual(state["stage"], "DONE")
         self.assertTrue(
@@ -759,47 +802,48 @@ class TestLoopsFlow(LoopsTestCase):
             payload["question"]["missing_fields"],
         )
 
-        # CHOOSE_SCOPE
+        # CHOOSE_SCOPE (every mutation polls first: a plain mutation leaves the
+        # orchestrator unpolled and the following one would be refused).
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         self.fill_sinais()
-        self.must("advance")
+        self.must_mutate("advance")
         r = self.run_cmd("next", "--json")
         check_json(r, "CHOOSE_SCOPE")
         # PROTO_CHECK
-        self.must("choose", "--option", "A")
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")
+        self.must_mutate("advance")
         r = self.run_cmd("next", "--json")
         check_json(r, "PROTO_CHECK")
         # SPEC_APPROVAL
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")
+        self.must_mutate("advance")
         r = self.run_cmd("next", "--json")
         check_json(r, "SPEC_APPROVAL")
         # BOLT_CHECK
-        self.must("approve-spec")
+        self.must_mutate("approve-spec")
         self.fill_bolt(1)
-        self.must("advance")
-        self.must("gate")
+        self.must_mutate("advance")
+        self.must_mutate("gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.must_mutate("advance")
         r = self.run_cmd("next", "--json")
         check_json(r, "BOLT_CHECK")
         # DEPLOY_CONFIRM
         self.commit_all("b1")
-        self.must("finish-build")
+        self.must_mutate("finish-build")
         self.fill_release()
-        self.must("advance")
+        self.must_mutate("advance")
         r = self.run_cmd("next", "--json")
         check_json(r, "DEPLOY_CONFIRM")
         # CLOSE_LOOP
-        self.must("confirm-deploy", "--tag", "v1")
+        self.must_mutate("confirm-deploy", "--tag", "v1")
         self.fill_medicoes()
         self.fill_next_loop()
-        self.must("advance")
+        self.must_mutate("advance")
         r = self.run_cmd("next", "--json")
         check_json(r, "CLOSE_LOOP")
 
@@ -984,41 +1028,47 @@ class TestChainedDirectives(LoopsTestCase):
         self.assertIn("DISPATCH_WORKER [SCAN]", payload["prompt"])
 
     def test_advance_chains_wait_human_at_every_stage(self):
+        # Only the first command polls: every --json success chains, so each
+        # advance below is reachable without a separate `next`. In text mode the
+        # poll is not recorded (the orchestrator got a summary, not a directive).
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed", "--json")
         # SCAN -> CHOOSE_SCOPE
         self.fill_sinais()
         head, payload = self.assert_chained(self.must("advance", "--json"), "advance/SCAN", "WAIT_HUMAN")
         self.assertEqual(head, "SCAN -> CHOOSE_SCOPE")
         # PROTOTYPE -> PROTO_CHECK
-        self.must("choose", "--option", "A")
+        self.assert_chained(self.must("choose", "--option", "A", "--json"), "choose")
         self.fill_prototype_log()
         self.assert_chained(self.must("advance", "--json"), "advance/PROTOTYPE", "WAIT_HUMAN")
         # SPEC -> SPEC_APPROVAL
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.assert_chained(
+            self.must("proto", "--action", "lock", "--variant", "Variant A", "--json"), "proto")
         self.fill_intent()
         self.fill_spec()
         self.assert_chained(self.must("advance", "--json"), "advance/SPEC", "WAIT_HUMAN")
         # BUILD -> GATE is a local run, not a worker
-        self.must("approve-spec")
+        self.assert_chained(self.must("approve-spec", "--json"), "approve-spec")
         self.fill_bolt(1)
         self.assert_chained(self.must("advance", "--json"), "advance/BUILD", "RUN_LOCAL")
         # REVIEW -> BOLT_CHECK
-        self.must("gate")
+        self.assert_chained(self.must("gate", "--json"), "gate")
         self.fill_review("APPROVED")
         self.assert_chained(self.must("advance", "--json"), "advance/REVIEW", "WAIT_HUMAN")
 
     def test_choose_and_proto_chain_worker_dispatch(self):
+        # Chain end to end: only the first command needs a poll — every
+        # --json success hands the next step in-band, so nothing goes stale.
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed", "--json")
         self.fill_sinais()
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("choose", "--option", "A", "--json"), "choose", "DISPATCH_WORKER")
         self.assertEqual(head, "CHOOSE_SCOPE -> PROTOTYPE (Option A)")
         self.assertEqual(payload["role"], "prototyper")
         self.fill_prototype_log()
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("proto", "--action", "lock", "--variant", "Variant A", "--json"),
             "proto lock", "DISPATCH_WORKER")
@@ -1029,7 +1079,7 @@ class TestChainedDirectives(LoopsTestCase):
         self.goto_build()
         state = load_state(self.target)
         state["stage"] = "SPEC_APPROVAL"
-        write_state(self.target, state)
+        write_state_polled(self.target, state)
         head, payload = self.assert_chained(
             self.must("approve-spec", "--json"), "approve-spec", "DISPATCH_WORKER")
         self.assertTrue(head.startswith("SPEC_APPROVAL -> BUILD"))
@@ -1043,7 +1093,7 @@ class TestChainedDirectives(LoopsTestCase):
         self.assertEqual(head, "GATE -> REVIEW (PASS)")
         self.assertEqual(payload["role"], "reviewer")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         self.commit_all("bolt1")
         head, payload = self.assert_chained(self.must("next-bolt", "--json"), "next-bolt", "DISPATCH_WORKER")
         self.assertEqual(head, "BOLT_CHECK -> BUILD (bolt 2)")
@@ -1052,47 +1102,49 @@ class TestChainedDirectives(LoopsTestCase):
         # steer is also a BUILD-stage command (from BOLT_CHECK)
         state = load_state(self.target)
         state["stage"] = "BOLT_CHECK"
-        write_state(self.target, state)
+        write_state_polled(self.target, state)
         head, payload = self.assert_chained(self.must("steer", "--feedback", "x", "--json"), "steer")
         self.assertEqual(head, "steer -> BUILD (human_feedback.md written)")
         self.assertEqual(payload["stage"], "BUILD")
 
     def test_tail_commands_chain(self):
         """finish-build, rework, confirm-deploy, close-loop all chain."""
+        # Every step chains (--json), so one poll at the start carries the
+        # whole tail — that is exactly what the versioning is meant to allow.
         self.goto_build()
-        self.must("gate")
+        self.assert_chained(self.must("gate", "--json"), "gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         self.commit_all("bolt1")
         self.assert_chained(self.must("finish-build", "--json"), "finish-build", "DISPATCH_WORKER")
         self.fill_release()
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("rework", "--feedback", "thin release notes", "--json"), "rework", "DISPATCH_WORKER")
         self.assertTrue(head.startswith("DEPLOY_CONFIRM -> PUBLISH (rework:"))
         self.fill_release()
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         self.assert_chained(self.must("confirm-deploy", "--tag", "v1", "--json"),
                             "confirm-deploy", "DISPATCH_WORKER")
         self.fill_medicoes()
         self.fill_next_loop()
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(self.must("close-loop", "--json"), "close-loop", "DONE")
         self.assertEqual(head, "CLOSE_LOOP -> DONE")
 
     def test_close_loop_next_chains_seed_question(self):
         self.goto_build()
-        self.must("gate")
+        self.assert_chained(self.must("gate", "--json"), "gate")
         self.fill_review("APPROVED")
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         self.commit_all("bolt1")
-        self.must("finish-build")
+        self.assert_chained(self.must("finish-build", "--json"), "finish-build")
         self.fill_release()
-        self.must("advance")
-        self.must("confirm-deploy", "--tag", "v1")
+        self.assert_chained(self.must("advance", "--json"), "advance")
+        self.assert_chained(self.must("confirm-deploy", "--tag", "v1", "--json"), "confirm-deploy")
         self.fill_medicoes()
         self.fill_next_loop()
-        self.must("advance")
+        self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("close-loop", "--next", "--json"), "close-loop --next", "WAIT_HUMAN")
         self.assertEqual(head, "CLOSE_LOOP -> SEED (loop 2)")
@@ -1110,10 +1162,13 @@ class TestChainedDirectives(LoopsTestCase):
             json.dump(cfg, fh, indent=2, sort_keys=True)
             fh.write("\n")
         self.goto_build()
-        # the first failure exceeds max_retries=0 and trips the breaker
+        # the first failure exceeds max_retries=0 and trips the breaker. A
+        # failed gate mutates state (it trips the breaker) without chaining, so
+        # the orchestrator must observe the trip before steering out of it.
         self.run_cmd("gate")
         state = load_state(self.target)
         self.assertTrue(state["circuit_broken"], "breaker should be tripped")
+        self.must("next")
         head, payload = self.assert_chained(
             self.must("reset-breaker", "--json"), "reset-breaker", "DISPATCH_WORKER")
         self.assertEqual(head, "reset-breaker -> BUILD (last_error.txt kept)")
@@ -1121,28 +1176,28 @@ class TestChainedDirectives(LoopsTestCase):
 
     def test_text_mode_keeps_confirmation_and_shows_next_step(self):
         self.fill_seed()
-        r = self.must("seed")
+        r = self.must_mutate("seed")
         head, next_line = self.assert_text_chained(r, "seed")
         self.assertEqual(head, "SEED -> SCAN")
         self.assertEqual(next_line, "Next: DISPATCH_WORKER [SCAN] — role scanner")
         # a WAIT_HUMAN next step names the recommended command
         self.fill_sinais()
-        r = self.must("advance")
+        r = self.must_mutate("advance")
         head, next_line = self.assert_text_chained(r, "advance")
         self.assertEqual(head, "SCAN -> CHOOSE_SCOPE")
         self.assertTrue(next_line.startswith("Next: WAIT_HUMAN — "), next_line)
         self.assertIn("choose --option A", next_line)
         # a RUN_LOCAL next step names the command to run
-        self.must("choose", "--option", "A")
+        self.must_mutate("choose", "--option", "A")
         self.fill_prototype_log()
-        self.must("advance")
-        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        self.must_mutate("advance")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
-        self.must("advance")
-        self.must("approve-spec")
+        self.must_mutate("advance")
+        self.must_mutate("approve-spec")
         self.fill_bolt(1)
-        head, next_line = self.assert_text_chained(self.must("advance"), "advance/BUILD")
+        head, next_line = self.assert_text_chained(self.must_mutate("advance"), "advance/BUILD")
         self.assertEqual(head, "BUILD -> GATE")
         self.assertIn("gate", next_line)
         self.assertTrue(next_line.startswith("Next: RUN_LOCAL — "), next_line)
@@ -1158,10 +1213,15 @@ class TestChainedDirectives(LoopsTestCase):
             fh.write("\n")
         self.goto_build()
         for flags in (("--json",), ()):
+            # exit 4 does not mutate state, so it does not consume the poll:
+            # the retry needs no extra `next` (proven by the second iteration
+            # and by the passing gate below).
             r = self.run_cmd("gate", *flags)
             self.assertEqual(r.returncode, 4, f"gate should exit 4: {r.stderr}")
             self.assertEqual(r.stdout.strip(), "", f"gate failure must print no directive: {r.stdout!r}")
         self.assertEqual(load_state(self.target)["stage"], "GATE")
+        self._override_config()
+        self.must("gate", "--json")
 
     def test_gate_failure_retry_prints_no_chained_directive(self):
         """A gate that fails (exit 1) must not chain anything either."""
@@ -1174,6 +1234,7 @@ class TestChainedDirectives(LoopsTestCase):
             json.dump(cfg, fh, indent=2, sort_keys=True)
             fh.write("\n")
         self.goto_build()
+        self.must("next")
         r = self.run_cmd("gate", "--json")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertNotIn("{", r.stdout, f"failed gate must print no payload: {r.stdout!r}")
@@ -1182,7 +1243,7 @@ class TestChainedDirectives(LoopsTestCase):
 
     def test_next_json_prints_exactly_one_payload(self):
         self.fill_seed()
-        self.must("seed")
+        self.must_mutate("seed")
         r = self.must("next", "--json")
         obj, end = json.JSONDecoder().raw_decode(r.stdout)
         self.assertEqual(r.stdout[end:].strip(), "", f"next --json printed more than one payload: {r.stdout!r}")
@@ -1320,6 +1381,414 @@ class TestChainedDirectiveTotalityInFlow(LoopsTestCase):
         self.assertEqual(r.returncode, 0, f"seed must still succeed:\n{r.stdout}\n{r.stderr}")
         self.assertIn("SEED -> SCAN", r.stdout)
         self.assertEqual(load_state(self.target)["stage"], "SCAN")
+
+
+class TestStateVersioning(LoopsTestCase):
+    """Monotonic state versioning and stale-state rejection.
+
+    state_version bumps once per state mutation; last_polled_version records
+    the version the orchestrator last observed (`next`, or a chained --json
+    directive). A mutation the orchestrator has not observed is refused.
+    """
+
+    STALE_PREFIX = "STALE_STATE: state_version is"
+
+    def versions(self):
+        s = load_state(self.target)
+        return s["state_version"], s["last_polled_version"]
+
+    def assert_stale(self, r, label):
+        self.assertEqual(r.returncode, 1, f"{label}: expected exit 1:\n{r.stdout}\n{r.stderr}")
+        self.assertIn(self.STALE_PREFIX, r.stderr, f"{label}: {r.stderr!r}")
+        self.assertIn(
+            "Run 'python .loops/loops.py next --json' before mutating state.", r.stderr,
+            f"{label}: {r.stderr!r}",
+        )
+
+    # --- the two fields ----------------------------------------------------
+
+    def test_default_state_declares_both_versions(self):
+        self.assertEqual(loops_core.DEFAULT_STATE["state_version"], 1)
+        self.assertEqual(loops_core.DEFAULT_STATE["last_polled_version"], 0)
+
+    def test_fresh_install_starts_unpolled_then_next_arms_it(self):
+        # A fresh workspace starts with last_polled_version 0: the first `next`
+        # is required before anything may mutate state.
+        self.assertEqual(load_state(self.target)["last_polled_version"], 0)
+        r = self.run_cmd("next")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        version, polled = self.versions()
+        self.assertEqual(polled, version)
+        # ...and the first mutating command works after that poll.
+        self.fill_seed()
+        self.must("seed")
+        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+
+    # --- one command, one increment ---------------------------------------
+
+    def test_seed_advance_and_gate_each_increment_exactly_once(self):
+        self.fill_seed()
+        self.must("next")
+        before, _ = self.versions()
+        self.must("seed")
+        after, _ = self.versions()
+        self.assertEqual(after - before, 1, "seed must bump state_version by exactly 1")
+
+        self.fill_sinais()
+        self.must("next")
+        before, _ = self.versions()
+        self.must("advance")
+        after, _ = self.versions()
+        self.assertEqual(after - before, 1, "advance must bump state_version by exactly 1")
+
+        # Drive the rest of the path with plain mutations (each polled first).
+        self.must_mutate("choose", "--option", "A")
+        self.fill_prototype_log()
+        self.must_mutate("advance")
+        self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
+        self.fill_intent()
+        self.fill_spec()
+        self.must_mutate("advance")
+        self.must_mutate("approve-spec")
+        self.fill_bolt(1)
+        self.must_mutate("advance")
+        self.must("next")
+        before, _ = self.versions()
+        self.must("gate")
+        after, _ = self.versions()
+        self.assertEqual(after - before, 1, "gate must bump state_version by exactly 1")
+
+    def test_every_mutating_command_increments_once(self):
+        """One command = one increment, for each command in the machine."""
+        self.fill_seed()
+        self.must("next")
+        steps = []
+        before, _ = self.versions()
+        self.must("seed")
+        steps.append(("seed", before, self.versions()[0]))
+        self.fill_sinais()
+        self.must("next")
+        before = self.versions()[0]
+        self.must("advance")
+        steps.append(("advance", before, self.versions()[0]))
+        for args in (
+            ("choose", "--option", "A"),
+        ):
+            self.must("next")
+            before = self.versions()[0]
+            self.must(*args)
+            steps.append((args[0], before, self.versions()[0]))
+        self.fill_prototype_log()
+        self.must("next")
+        before = self.versions()[0]
+        self.must("advance")
+        steps.append(("advance(PROTOTYPE)", before, self.versions()[0]))
+        self.must("next")
+        before = self.versions()[0]
+        self.must("proto", "--action", "lock", "--variant", "Variant A")
+        steps.append(("proto", before, self.versions()[0]))
+        self.fill_intent()
+        self.fill_spec()
+        self.must("next")
+        before = self.versions()[0]
+        self.must("advance")
+        steps.append(("advance(SPEC)", before, self.versions()[0]))
+        self.must("next")
+        before = self.versions()[0]
+        self.must("approve-spec")
+        steps.append(("approve-spec", before, self.versions()[0]))
+        self.fill_bolt(1)
+        self.must("next")
+        before = self.versions()[0]
+        self.must("advance")
+        steps.append(("advance(BUILD)", before, self.versions()[0]))
+        self.must("next")
+        before = self.versions()[0]
+        self.must("gate")
+        steps.append(("gate", before, self.versions()[0]))
+        for label, before, after in steps:
+            self.assertEqual(after - before, 1, f"{label}: {before} -> {after} (expected +1)")
+
+    def test_next_and_core_render_do_not_increment(self):
+        self.fill_seed()
+        before, _ = self.versions()
+        self.must("next")
+        self.must("next", "--json")
+        self.must("status")
+        self.assertEqual(self.versions()[0], before, "polling and reading must not bump the version")
+        # core --render-md writes the core files, not the state machine.
+        before, _ = self.versions()
+        self.must("core", "--render-md", "--approved-by", "Test Human")
+        self.assertEqual(self.versions()[0], before, "core render must not bump the version")
+
+    # --- stale rejection ---------------------------------------------------
+
+    def test_second_mutation_without_poll_is_refused(self):
+        self.fill_seed()
+        self.must("next")
+        self.must("seed")  # no --json: the orchestrator got no next step
+        version, polled = self.versions()
+        self.assertEqual((version, polled), (version, version - 1))
+        r = self.run_cmd("advance")
+        self.assert_stale(r, "advance after an unpolled seed")
+        self.assertIn(
+            f"STALE_STATE: state_version is {version} (last polled {polled}).", r.stderr
+        )
+        # nothing moved
+        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+        # `next` re-arms it
+        self.must("next")
+        self.assertEqual(self.versions()[1], self.versions()[0])
+        self.fill_sinais()
+        self.must("advance")
+        self.assertEqual(load_state(self.target)["stage"], "CHOOSE_SCOPE")
+
+    def test_stale_refusal_precedes_stage_and_validation(self):
+        """The stale guard runs before any stage or artifact validation."""
+        self.fill_seed()
+        self.must("next")
+        self.must("seed")
+        # `choose` is valid in CHOOSE_SCOPE, but SCAN is the current stage:
+        # without the guard this would report a stage error.
+        r = self.run_cmd("choose", "--option", "A")
+        self.assert_stale(r, "choose in a stale SCAN")
+        self.assertNotIn("invalid in stage", r.stderr)
+
+    def test_every_mutating_command_is_gated(self):
+        """Each mutating command refuses a stale state before doing anything."""
+        cases = [
+            (("seed",), "SEED"),
+            (("choose", "--option", "A"), "CHOOSE_SCOPE"),
+            (("proto", "--action", "lock"), "PROTO_CHECK"),
+            (("approve-spec",), "SPEC_APPROVAL"),
+            (("advance",), "SCAN"),
+            (("gate",), "GATE"),
+            (("next-bolt",), "BOLT_CHECK"),
+            (("steer", "--feedback", "x"), "BOLT_CHECK"),
+            (("finish-build",), "BOLT_CHECK"),
+            (("confirm-deploy",), "DEPLOY_CONFIRM"),
+            (("reset-breaker",), "BUILD"),
+            (("close-loop",), "CLOSE_LOOP"),
+            (("rework", "--feedback", "x"), "SPEC_APPROVAL"),
+            (("core", "--render-md", "--approved-by", "Test Human"), "SEED"),
+        ]
+        for args, stage in cases:
+            state = load_state(self.target)
+            state["stage"] = stage
+            state["circuit_broken"] = False
+            state["last_polled_version"] = 0  # never observed
+            write_state(self.target, state)
+            r = self.run_cmd(*args)
+            self.assert_stale(r, f"{args[0]} in {stage}")
+
+    def test_read_only_commands_never_gated(self):
+        self.write_valid_core()  # so `core --check` has a core to validate
+        state = load_state(self.target)
+        state["last_polled_version"] = 0
+        write_state(self.target, state)
+        for args in (("status",), ("next",), ("next", "--json"), ("doctor",),
+                     ("core", "--check"), ("core",)):
+            r = self.run_cmd(*args)
+            self.assertEqual(r.returncode, 0, f"{args}: read-only must not be gated:\n{r.stderr}")
+            self.assertNotIn(self.STALE_PREFIX, r.stderr, f"{args}: {r.stderr!r}")
+
+    def test_init_is_not_gated(self):
+        state = load_state(self.target)
+        state["last_polled_version"] = 0
+        write_state(self.target, state)
+        r = self.run_cmd("init")
+        self.assertEqual(r.returncode, 0, f"init creates the workspace and must not be gated: {r.stderr}")
+
+    # --- chaining keeps working -------------------------------------------
+
+    def test_chained_seed_then_advance_both_succeed(self):
+        """Session 8 chaining survives: a --json success records the poll."""
+        self.fill_seed()
+        self.must("next")
+        r = self.must("seed", "--json")
+        self.assertIn("SEED -> SCAN", r.stdout)
+        version, polled = self.versions()
+        self.assertEqual(polled, version, "a chained directive must record the poll")
+        self.fill_sinais()
+        r = self.must("advance", "--json")  # no `next` in between
+        self.assertIn("SCAN -> CHOOSE_SCOPE", r.stdout)
+
+    def test_whole_loop_chains_without_extra_polls(self):
+        """From one poll, --json carries the loop: nothing goes stale."""
+        self.fill_seed()
+        self.must("next")
+        self.must("seed", "--json")
+        self.fill_sinais()
+        self.must("advance", "--json")
+        self.must("choose", "--option", "A", "--json")
+        self.fill_prototype_log()
+        self.must("advance", "--json")
+        self.must("proto", "--action", "lock", "--variant", "Variant A", "--json")
+        self.fill_intent()
+        self.fill_spec()
+        self.must("advance", "--json")
+        self.must("approve-spec", "--json")
+        self.fill_bolt(1)
+        self.must("advance", "--json")
+        self.must("gate", "--json")
+        self.assertEqual(load_state(self.target)["stage"], "REVIEW")
+        version, polled = self.versions()
+        self.assertEqual(polled, version)
+
+    def test_text_mode_does_not_record_the_poll(self):
+        """A text-mode run gets a summary, not a directive: the poll stays."""
+        self.fill_seed()
+        self.must("next")
+        version, polled = self.versions()
+        self.must("seed")
+        new_version, new_polled = self.versions()
+        self.assertEqual(new_version, version + 1)
+        self.assertEqual(new_polled, polled, "text mode must not record a poll")
+
+    def test_gate_that_cannot_run_does_not_consume_the_poll(self):
+        cfg_path = self.target / ".loops" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["gates"] = [{"name": "Lint", "cmd": ""}]
+        cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        self.goto_build()
+        for _ in range(2):
+            r = self.run_cmd("gate", "--json")
+            self.assertEqual(r.returncode, 4, r.stderr)
+            self.assertNotIn(self.STALE_PREFIX, r.stderr, "exit 4 must not trip the stale guard")
+
+    def test_failed_gate_requires_a_poll_before_the_retry(self):
+        """A failed gate mutates state, so the orchestrator must observe it."""
+        cfg_path = self.target / ".loops" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        py = shlex.quote(sys.executable)
+        cfg["gates"] = [{"name": "Lint", "cmd": f"{py} -c \"raise SystemExit(1)\""}]
+        cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        self.goto_build()
+        self.must("next")
+        r = self.run_cmd("gate")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(load_state(self.target)["stage"], "BUILD")
+        self.fill_bolt(1)
+        r = self.run_cmd("advance")
+        self.assert_stale(r, "advance after an unpolled failed gate")
+        self.must("next")
+        self.must("advance")
+
+    # --- backward compatibility -------------------------------------------
+
+    def test_legacy_state_without_version_fields_is_migrated(self):
+        self.fill_seed()
+        sp = self.target / ".loops" / "state.json"
+        state = json.loads(sp.read_text(encoding="utf-8"))
+        for key in ("state_version", "last_polled_version"):
+            state.pop(key)
+        sp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # an existing install is not punished for upgrading: both initialize to 1
+        r = self.run_cmd("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.versions(), (1, 1), "a legacy workspace is not stale")
+        self.assertIn("state_version", sp.read_text(encoding="utf-8"))
+        self.assertIn("last_polled_version", sp.read_text(encoding="utf-8"))
+        r = self.run_cmd("next")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.versions(), (1, 1))
+        # and a mutating command works immediately (no stale refusal)
+        self.must("core", "--render-md", "--approved-by", "Test Human")
+        self.must("seed")
+        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+
+    def test_migration_does_not_bump_state_version(self):
+        """Filling in missing keys is not a state transition."""
+        sp = self.target / ".loops" / "state.json"
+        state = json.loads(sp.read_text(encoding="utf-8"))
+        init_version = state["state_version"]
+        for key in ("state_version", "last_polled_version", "bolt_base", "baseline", "spec_hash"):
+            state.pop(key)
+        sp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        r = self.run_cmd("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            self.versions(), (1, 1),
+            f"the migration re-save must not increment (init left {init_version})",
+        )
+
+    def test_corrupt_version_fields_are_reinitialized(self):
+        # A state.json that carries the fields but with unusable values (e.g.
+        # truncated by an editor) is treated as legacy: both reset to 1.
+        sp = self.target / ".loops" / "state.json"
+        state = json.loads(sp.read_text(encoding="utf-8"))
+        state["state_version"] = None
+        state["last_polled_version"] = "two"
+        sp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        r = self.run_cmd("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.versions(), (1, 1))
+
+
+class TestStateVersioningUnit(unittest.TestCase):
+    """The I/O layer: save_state bumps, _persist_state and mark_polled do not."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = loops_core.Workspace(str(Path(self.tmp.name) / "repo"))
+        self.ws.workspace.mkdir(parents=True, exist_ok=True)
+        self.state = dict(loops_core.DEFAULT_STATE)
+        loops_core.save_state(self.ws, self.state)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def on_disk(self):
+        return json.loads(self.ws.state_path.read_text(encoding="utf-8"))
+
+    def test_save_state_bumps_by_one(self):
+        self.assertEqual(self.on_disk()["state_version"], 2)  # 1 from DEFAULT_STATE
+        loops_core.save_state(self.ws, self.state)
+        self.assertEqual(self.on_disk()["state_version"], 3)
+
+    def test_persist_state_does_not_bump(self):
+        loops_core._persist_state(self.ws, self.state)
+        loops_core._persist_state(self.ws, self.state)
+        self.assertEqual(self.on_disk()["state_version"], 2)
+
+    def test_mark_polled_records_without_bumping(self):
+        self.state["state_version"] = 7
+        self.state["last_polled_version"] = 3
+        loops_core._persist_state(self.ws, self.state)
+        loops_core.mark_polled(self.ws, self.state)
+        disk = self.on_disk()
+        self.assertEqual(disk["last_polled_version"], 7)
+        self.assertEqual(disk["state_version"], 7, "mark_polled must not bump state_version")
+
+    def test_require_fresh_poll_passes_when_equal_and_dies_when_not(self):
+        fresh = {"state_version": 4, "last_polled_version": 4}
+        loops_core.require_fresh_poll(self.ws, fresh)  # no exit
+        stale = {"state_version": 4, "last_polled_version": 3}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                loops_core.require_fresh_poll(self.ws, stale)
+        self.assertEqual(ctx.exception.code, loops_core.EXIT_FAIL)
+        self.assertEqual(
+            err.getvalue().strip(),
+            "error: STALE_STATE: state_version is 4 (last polled 3). "
+            "Run 'python .loops/loops.py next --json' before mutating state.",
+        )
+
+    def test_require_fresh_poll_defaults_when_fields_absent(self):
+        # Absent fields read as version 1 / polled 0 — the fresh-install default.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit):
+                loops_core.require_fresh_poll(self.ws, {})
+
+    def test_load_state_does_not_bump_on_migration(self):
+        self.ws.state_path.write_text(
+            json.dumps({"loop": 1, "stage": "SEED"}, indent=2) + "\n", encoding="utf-8"
+        )
+        state = loops_core.load_state(self.ws)
+        self.assertEqual((state["state_version"], state["last_polled_version"]), (1, 1))
+        self.assertEqual(self.on_disk()["state_version"], 1)
 
 
 if __name__ == "__main__":
