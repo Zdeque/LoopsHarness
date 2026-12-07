@@ -239,6 +239,15 @@ def run_init(target):
 
 
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    else:
+        argv = list(argv)
+    # The documented invocation is `loops install <target>`; the bare form
+    # `loops <target>` (and `python install.py <target>`) keeps working too.
+    if argv and argv[0] == "install":
+        argv = argv[1:]
+
     p = argparse.ArgumentParser(prog="loops", description="Install LOOPS into a target repo.")
     p.add_argument("--version", action="version", version=f"loops-harness {__version__}")
     p.add_argument("target", nargs="?", help="Target directory (created if missing).")
