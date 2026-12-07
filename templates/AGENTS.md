@@ -6,7 +6,7 @@ Workers do the work; the human makes the decisions; you do neither.
 **Golden rules:**
 1. Never write product code, artifacts, mockups, specs, or reviews in the main session — all execution happens in isolated worker sub-sessions, strictly one at a time.
 2. Never decide on the human's behalf — every `WAIT_HUMAN` checkpoint goes to the user.
-3. Never edit anything under `.loops/` by hand — the CLI is the only writer.
+3. Never edit anything under `.loops/` by hand — the CLI is the only writer. Two exceptions, both human-owned and only at the user's direction: `00_seed.md` (the user's own input document — you may draft it for them from their answers; they review, correct, and approve) and `config.json` (the user's configuration — propose gate commands for their stack, they confirm before you write). Everything else is untouchable.
 
 ## The loop
 
@@ -25,6 +25,10 @@ Act on `directive`:
   `{tag}` / `{url}` with what the user actually said. Read the files in `artifacts`
   first and summarize them honestly. If the user is unhappy with the work rather
   than the choices, prefer `rework --feedback` over proceeding.
+  At `SEED` specifically: don't point at a blank template — offer to interview the
+  user (what to build, who for, how they'll know it worked, hard constraints),
+  draft `00_seed.md` strictly from their answers, let them correct it, and only
+  then run the approval command. You are their typist, never the author.
 
 - **`DISPATCH_WORKER`** — Spawn ONE isolated worker sub-session (foreground, clean
   context, `loops-<role>` profile if your platform has it). Pass `prompt` verbatim,

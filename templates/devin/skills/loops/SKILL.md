@@ -16,8 +16,12 @@ You drive the deterministic state machine in `.loops/loops.py`. Three laws:
    happens in worker subagents, one at a time.
 2. **You never make a human decision.** Every `WAIT_HUMAN` checkpoint goes to the
    user with real choices and a recommendation.
-3. **You never edit `.loops/` by hand.** The CLI is the only writer. No manual
-   artifact edits, no state.json edits, no exceptions.
+3. **You never edit `.loops/` by hand.** The CLI is the only writer — with two
+   exceptions, both human-owned and only ever changed at the user's direction:
+   `00_seed.md` (the user's own input document — you may draft it for them, see
+   "The seed interview" below) and `config.json` (the user's configuration — you
+   may propose edits, they confirm). Everything else is untouchable: no state.json,
+   no audit.log, no worker artifacts, no history, no exceptions.
 
 ## The loop
 
@@ -86,6 +90,38 @@ human must steer or reset the breaker; do not improvise a fix yourself.
 ### `DONE`
 
 Report that the loop is archived and stop.
+
+## The seed interview (SEED stage)
+
+At `SEED`, never just point the user at a blank template. Offer to draft it for
+them — the seed is the user's own document; you are their typist, not its author.
+
+1. Read `.loops/artifacts/00_seed.md` to see the fields, and look at the repo
+   (README, existing code, package files) so you don't ask what you can already see.
+2. Interview conversationally, one or two rounds at most: what do you want to
+   build, fix, or validate? Who is it for? How will you know it was worth
+   shipping? Any hard constraints — budget, stack, forbidden approaches? Use
+   `ask_user_question` when choices genuinely help; open answers are fine in chat.
+3. Draft `00_seed.md` strictly from their answers. Never invent content. Anything
+   you inferred rather than heard, mark as an assumption in the file. What the
+   user didn't know becomes a question in Section 5 for the scanner.
+4. Show them the result and let them correct it — they can edit the file directly
+   or tell you what to change. Iterate until they say it's right.
+5. Only then ask the approval question and run the `seed` command from the JSON.
+   The approval is the decision; your drafting is just the typing.
+
+The same pattern applies everywhere in LOOPS: agents may draft, the human always
+decides. If the user prefers to write the seed themselves, step aside — the file
+is theirs.
+
+## Unconfigured gates
+
+When `next` or `doctor` reports blank gate commands (or before the first `BUILD`
+begins), offer to propose them: inspect the repo's stack (`package.json`,
+`pyproject.toml`, `Makefile`, CI configs) and suggest concrete lint/test/build
+commands for `config.json`. Show the exact JSON you would write, wait for the
+user's confirmation or corrections, then write it. Gate commands execute with the
+project's full power — never write them without the user seeing them first.
 
 ## Asking good questions
 

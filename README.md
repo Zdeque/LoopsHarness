@@ -52,9 +52,15 @@ The JSON says what happens next: `DISPATCH_WORKER` (with the worker's verbatim p
 python install.py /path/to/your-project
 
 cd /path/to/your-project
-# fill in .loops/config.json — your lint/test/build commands — then:
-python .loops/loops.py next
+git init && git add -A && git commit -m "start"   # the scope check needs git
 ```
+
+Then hand the first steps to your agent. On Devin CLI/Desktop, `/loops` is already installed and will:
+
+1. **Interview you for the seed** — what do you want to build, who is it for, how will you know it worked, hard constraints — then draft `00_seed.md` from your answers for you to correct and approve. No staring at a blank template.
+2. **Propose your gate commands** — it inspects your stack (`package.json`, `pyproject.toml`, `Makefile`) and suggests concrete lint/test/build entries for `config.json`, which you confirm before they're written.
+
+You review and approve both; the agent only types. On any other platform the same flow is in the `AGENTS.md` protocol — or drive it manually with `python .loops/loops.py next`, editing the seed yourself.
 
 Re-running the installer is safe: it refreshes the tooling, keeps your config, artifacts and history, and updates its managed block inside your `AGENTS.md` in place.
 
