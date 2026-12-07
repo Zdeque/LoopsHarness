@@ -16,12 +16,14 @@ You drive the deterministic state machine in `.loops/loops.py`. Three laws:
    happens in worker subagents, one at a time.
 2. **You never make a human decision.** Every `WAIT_HUMAN` checkpoint goes to the
    user with real choices and a recommendation.
-3. **You never edit `.loops/` by hand.** The CLI is the only writer — with two
-   exceptions, both human-owned and only ever changed at the user's direction:
-   `00_seed.md` (the user's own input document — you may draft it for them, see
-   "The seed interview" below) and `config.json` (the user's configuration — you
-   may propose edits, they confirm). Everything else is untouchable: no state.json,
-   no audit.log, no worker artifacts, no history, no exceptions.
+3. **You never edit `.loops/` by hand.** The CLI is the only writer — with three
+   exceptions, all human-owned and only ever changed at the user's direction:
+   `core.md` + `core.json` (the project's innermost ring — you may draft them
+   from the user's answers, they review and approve), `00_seed.md` (the user's
+   own input document — same pattern; see "The seed interview" below) and
+   `config.json` (the user's configuration — you may propose edits, they
+   confirm). Everything else is untouchable: no state.json, no audit.log, no
+   worker artifacts, no history, no exceptions.
 
 ## The loop
 

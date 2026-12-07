@@ -66,11 +66,11 @@
 
 ### Visual & Runtime Assertions (When `visual_proof` Is Enabled)
 - **Desktop Viewport (`1440x900` — Light & Dark):**
-  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_desktop_light.png`
-  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_desktop_dark.png`
+  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_root_1440x900_light.png`
+  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_root_1440x900_dark.png`
 - **Mobile Viewport (`390x844` — Light & Dark):**
-  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_mobile_light.png`
-  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_mobile_dark.png`
+  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_root_390x844_light.png`
+  - Screenshot Path: `.loops/artifacts/evidence/bolt_01_root_390x844_dark.png`
 - **Automated DOM & Network Checks:**
   - Horizontal Overflow (`scrollWidth > clientWidth`): `0` pages
   - Console Errors (`console.error`): `0`

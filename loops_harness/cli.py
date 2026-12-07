@@ -190,7 +190,7 @@ def ensure_gitignore_entry(target, entry):
     return True
 
 
-def copy_platform_files(target, platform, force):
+def copy_platform_files(target, platform):
     """Install the AGENTS.md managed block and, for devin, the .devin/ files."""
     result = install_agents_block(target)
     print(f"AGENTS.md managed block: {result}")
@@ -263,7 +263,7 @@ def main(argv=None):
     # Write config.json (only when missing or --force)
     write_config(target, args.force)
     # Platform files
-    copy_platform_files(target, args.platform, args.force)
+    copy_platform_files(target, args.platform)
     # Always run init (idempotent; seeds only missing artifacts with correct loop number)
     run_init(target)
 

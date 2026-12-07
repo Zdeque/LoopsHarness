@@ -20,7 +20,7 @@
 ---
 
 ## 2. Factual Answers to Seed Questions
-<!-- Direct answers to the unknowns listed in Section 5 of `00_seed.md`, backed by file paths, benchmarks, or source URLs. -->
+<!-- Direct answers to the unknowns listed in Section 6 of `00_seed.md`, backed by file paths, benchmarks, or source URLs. -->
 
 1. **Question 1:**
    - **Finding:** 
@@ -33,7 +33,7 @@
 ---
 
 ## 3. External References & Constraints Audit
-<!-- Verification of technical feasibility against Section 4 (Hard Constraints) of `00_seed.md`. -->
+<!-- Verification of technical feasibility against Section 5 (Hard Constraints & Non-Negotiables) of `00_seed.md`. -->
 
 | Constraint / Reference | Status | Factual Observation |
 | :--- | :--- | :--- |

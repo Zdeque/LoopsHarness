@@ -57,7 +57,7 @@
 ---
 
 ## 5. Measurement Anchor (For `MEASURE` Stage)
-<!-- Links back to Section 6 of `00_seed.md` so post-release evaluation in `08_medicoes.md` stays objective. -->
+<!-- Links back to Section 7 of `00_seed.md` so post-release evaluation in `08_medicoes.md` stays objective. -->
 
 - **Primary Metric to Observe After Deploy:** 
 - **Baseline Value (Before Loop):** `NOT MEASURED` (or dated baseline)

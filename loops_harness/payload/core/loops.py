@@ -1394,6 +1394,19 @@ def cmd_doctor(ws, args):
         else:
             line("PASS", "gates", "all gates configured")
 
+    # 4b. Plugins configured
+    if cfg is not None:
+        blank = _unconfigured_plugins(cfg)
+        enabled = [p["name"] for p in cfg.get("plugins", []) if p.get("enabled")]
+        if blank:
+            named = ", ".join(f"'{n}'" for n in blank)
+            line("FAIL", "plugins", f"plugins {named} have no command")
+            fails.append("plugins")
+        elif enabled:
+            line("PASS", "plugins", "all enabled plugins configured")
+        else:
+            line("PASS", "plugins", "no plugins enabled")
+
     # 5. scope_check: git repo with a commit
     if cfg is not None and cfg.get("scope_check", False):
         head = _git_head(ws)
@@ -1428,15 +1441,14 @@ def cmd_doctor(ws, args):
     else:
         line("PASS", "style_guide", "style_guide.md present")
 
-    # 7. AGENTS.md contains the LOOPS:BEGIN marker
+    # 7. AGENTS.md contains the LOOPS markers
     agents_path = repo_root / "AGENTS.md"
     if agents_path.exists():
         agents_text = agents_path.read_text(encoding="utf-8")
-        if "<!-- LOOPS:BEGIN" in agents_text:
-            line("WARN", "agents", "AGENTS.md contains LOOPS:BEGIN marker (markers added in handoff 2)")
-            warns.append("agents")
+        if "<!-- LOOPS:BEGIN -->" in agents_text and "<!-- LOOPS:END -->" in agents_text:
+            line("PASS", "agents", "AGENTS.md contains LOOPS markers")
         else:
-            line("WARN", "agents", "AGENTS.md missing LOOPS:BEGIN marker")
+            line("WARN", "agents", "AGENTS.md missing LOOPS:BEGIN/END markers")
             warns.append("agents")
     else:
         line("WARN", "agents", "AGENTS.md not found")
@@ -1809,6 +1821,8 @@ def build_next_json(ws, state, cfg, text_msg):
         if not cfg["gates"] or blank_gates or blank_plugins:
             out["directive"] = "WAIT_HUMAN"
             out["question"] = None
+            out["unconfigured_gates"] = blank_gates
+            out["unconfigured_plugins"] = blank_plugins
             return out
         out["directive"] = "RUN_LOCAL"
         out["command"] = f"{py_launcher()} .loops/loops.py gate"

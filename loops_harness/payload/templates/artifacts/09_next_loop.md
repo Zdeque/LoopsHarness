@@ -6,7 +6,7 @@
 - **Compiled At:** `YYYY-MM-DDTHH:MM:SSZ`
 - **Measurement Reference:** `.loops/artifacts/08_medicoes.md`
 - **Intent Reference:** `.loops/artifacts/03_intent.md`
-- **Closure Status:** `AWAITING_HUMAN` <!-- AWAITING_HUMAN | ARCHIVED_STOPPED | ARCHIVED_NEXT_LOOP -->
+- **Closure Status:** `AWAITING_HUMAN` <!-- AWAITING_HUMAN | ARCHIVE_AND_STOP | START_NEXT_LOOP -->
 
 ---
 
