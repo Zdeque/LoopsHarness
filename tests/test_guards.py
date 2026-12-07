@@ -633,6 +633,40 @@ class TestDoctor(LoopsTestCase):
         r = self.run_cmd("doctor", env_extra={"LOOPS_MODE": "worker"})
         self.assertNotEqual(r.returncode, 3, "doctor is read-only and must run in worker mode")
 
+    # --- project core health -------------------------------------------------------------
+
+    def test_core_warns_when_not_defined(self):
+        # A fresh install has no core: that is a WARN (the interview is next),
+        # not a failure.
+        self.assertFalse((self.target / ".loops" / "core.md").exists())
+        r = self._doctor()
+        self.assertEqual(self._status_of(r.stdout, "core"), "WARN", r.stdout)
+        self.assertIn("not defined yet", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_core_passes_when_valid(self):
+        self.write_valid_core()
+        r = self._doctor()
+        self.assertEqual(self._status_of(r.stdout, "core"), "PASS", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_core_fails_when_md_hand_edited(self):
+        self.write_valid_core()
+        core_md = self.target / ".loops" / "core.md"
+        core_md.write_text(core_md.read_text(encoding="utf-8") + "\nhand edit\n", encoding="utf-8")
+        r = self._doctor()
+        self.assertEqual(self._status_of(r.stdout, "core"), "FAIL", r.stdout)
+        self.assertIn("problem(s):", r.stdout)
+        self.assertIn("differs from the deterministic render", r.stdout)
+        self.assertEqual(r.returncode, 1, "a FAIL core check must exit 1")
+
+    def test_core_fails_when_json_malformed(self):
+        (self.target / ".loops" / "core.json").write_text("{ not json\n", encoding="utf-8")
+        r = self._doctor()
+        self.assertEqual(self._status_of(r.stdout, "core"), "FAIL", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(r.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -480,6 +480,78 @@ def lint_metrics(text):
     return errors
 
 
+def _seed_references(text):
+    """Parse the §4 `- **Reference N:** <target> — *why:* <rationale>` rows.
+
+    Shared by seed_missing_fields (validation) and build_north_star_block (the
+    injected North Star). Returns a list of dicts in document order:
+        {"n": "<N>", "target": str, "rationale": str, "none_escape": bool}
+    Rules: a parenthetical-only side counts as empty; a row whose target is
+    empty (including a why-only row) is an unfilled template row and is
+    dropped; a target starting with 'None' is an escape whose reason is the
+    remainder. The caller decides what an empty rationale or a reasonless
+    'None' means.
+    """
+    out = []
+
+    def parenthetical_only(value):
+        return bool(re.fullmatch(r"\([^)]*\)", value.strip()))
+
+    why_marker_re = re.compile(r"[*]*why[*]*:", re.I)
+    reference_re = re.compile(r"^- \*\*Reference (\d+):\*\*[ \t]*(.*)$", re.M)
+    for m in reference_re.finditer(text):
+        ref_n = m.group(1)
+        raw_value = m.group(2).strip()
+        why_match = why_marker_re.search(raw_value)
+        if why_match:
+            raw_target = raw_value[:why_match.start()]
+            # The template separates target and rationale with a dash before
+            # '*why:'. Strip that delimiter (and surrounding whitespace) from
+            # the end of the target side.
+            target = re.sub(r"[—–\-\s]+$", "", raw_target).strip()
+            # Markdown often writes the label as '*why:*' (the closing '*'
+            # follows the colon). The lenient separator regex stops at the
+            # colon, so consume any immediately following asterisks as part of
+            # the separator rather than treating them as rationale text.
+            rationale_start = why_match.end()
+            while rationale_start < len(raw_value) and raw_value[rationale_start] == "*":
+                rationale_start += 1
+            rationale = raw_value[rationale_start:].strip()
+        else:
+            target = raw_value.strip()
+            rationale = ""
+
+        if parenthetical_only(target):
+            target = ""
+        if parenthetical_only(rationale):
+            rationale = ""
+
+        # Both-empty rows are unfilled template rows. A row with the why
+        # filled but no target is likewise unfilled, not a valid reference.
+        if not target:
+            continue
+
+        none_match = re.match(r"none\b", target, re.I)
+        if none_match:
+            remainder = target[none_match.end():]
+            reason = re.sub(r"^[\s—–\-:,]+", "", remainder).strip()
+            out.append({
+                "n": ref_n,
+                "target": target,
+                "rationale": reason,
+                "none_escape": True,
+            })
+            continue
+
+        out.append({
+            "n": ref_n,
+            "target": target,
+            "rationale": rationale,
+            "none_escape": False,
+        })
+    return out
+
+
 def seed_missing_fields(text):
     """C4: return list of missing/invalid required entries from 00_seed.md.
 
@@ -526,45 +598,9 @@ def seed_missing_fields(text):
     reference_errors = []
     has_valid_reference = False
     has_valid_none_escape = False
-    why_marker_re = re.compile(r"[*]*why[*]*:", re.I)
-    reference_re = re.compile(r"^- \*\*Reference (\d+):\*\*[ \t]*(.*)$", re.M)
-    for m in reference_re.finditer(text):
-        ref_n = m.group(1)
-        raw_value = m.group(2).strip()
-        why_match = why_marker_re.search(raw_value)
-        if why_match:
-            raw_target = raw_value[:why_match.start()]
-            # The template separates target and rationale with a dash before
-            # '*why:'. Strip that delimiter (and surrounding whitespace) from
-            # the end of the target side.
-            target = re.sub(r"[—–\-\s]+$", "", raw_target).strip()
-            # Markdown often writes the label as '*why:*' (the closing '*'
-            # follows the colon). The lenient separator regex stops at the
-            # colon, so consume any immediately following asterisks as part of
-            # the separator rather than treating them as rationale text.
-            rationale_start = why_match.end()
-            while rationale_start < len(raw_value) and raw_value[rationale_start] == "*":
-                rationale_start += 1
-            rationale = raw_value[rationale_start:].strip()
-        else:
-            target = raw_value.strip()
-            rationale = ""
-
-        if parenthetical_only(target):
-            target = ""
-        if parenthetical_only(rationale):
-            rationale = ""
-
-        # Both-empty rows are unfilled template rows. A row with the why
-        # filled but no target is likewise unfilled, not a valid reference.
-        if not target:
-            continue
-
-        none_match = re.match(r"none\b", target, re.I)
-        if none_match:
-            remainder = target[none_match.end():]
-            reason = re.sub(r"^[\s—–\-:,]+", "", remainder).strip()
-            if reason:
+    for ref in _seed_references(text):
+        if ref["none_escape"]:
+            if ref["rationale"]:
                 has_valid_none_escape = True
             else:
                 reference_errors.append(
@@ -572,9 +608,9 @@ def seed_missing_fields(text):
                 )
             continue
 
-        if not rationale:
+        if not ref["rationale"]:
             reference_errors.append(
-                f"References (§4): Reference {ref_n} has a target but no why — "
+                f"References (§4): Reference {ref['n']} has a target but no why — "
                 "a reference without its why is decoration"
             )
         else:
@@ -1529,6 +1565,107 @@ def worker_constraints_block(cfg):
     return "\n".join(lines)
 
 
+NORTH_STAR_HEADER = "## Project North Star (read this before anything else)"
+
+
+def _north_star_seed_text(ws):
+    """The current loop's 00_seed.md text, or "" when it cannot be read."""
+    try:
+        p = ws.artifact("00_seed.md")
+        if not p.exists():
+            return ""
+        return p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _seed_scalar(text, section, label):
+    """read_field, except a parenthetical-only hint counts as empty."""
+    val = read_field(text, section, label)
+    if re.fullmatch(r"\([^)]*\)", val.strip()):
+        return ""
+    return val.strip()
+
+
+def build_north_star_block(ws):
+    """The project core, injected into every worker prompt.
+
+    Deterministic: the same core.json + 00_seed.md always render the same
+    string. Returns "" when the core is missing or invalid (R4: a workspace
+    installed mid-loop has no core and must not get a half-block) and never
+    raises — an unforeseen shape degrades to "" rather than breaking `next`.
+
+    The block is injected context, not a file-access grant: it widens no
+    stage's allowed inputs.
+    """
+    try:
+        ok, _errors = validate_core(ws)
+        if not ok:
+            return ""
+        data = json.loads(ws.core_json_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ""
+
+        lines = [
+            NORTH_STAR_HEADER,
+            "",
+            f"**What we are building:** {data['about'].strip()}",
+            f"**Problem it solves:** {data['solves'].strip()}",
+            f"**The innermost core (what survives every cut):** "
+            f"{data['innermost_core'].strip()}",
+            "",
+            "**References and why they matter:**",
+        ]
+        for entry in data["inspirations"]:
+            lines.append(f"- **{entry['name'].strip()}** — {entry['why'].strip()}")
+            lines.append(
+                f"  Take: {entry['take'].strip()} | Leave: {entry['leave'].strip()}"
+            )
+        lines.append("")
+        lines.append("**What we refuse to become:**")
+        for entry in data["anti_inspirations"]:
+            lines.append(
+                f"- {entry['refuses'].strip()} — because {entry['because'].strip()}"
+            )
+
+        # Seed fields are optional: an absent seed or an empty field omits
+        # its line rather than printing an empty label.
+        seed_text = _north_star_seed_text(ws)
+        loop_goal = _seed_scalar(seed_text, "2", "Core Problem / Goal") if seed_text else ""
+        loop_serves = (
+            _seed_scalar(seed_text, "1", "How this loop serves the core")
+            if seed_text else ""
+        )
+        loop_outcome = _seed_scalar(seed_text, "7", "Observable Outcome") if seed_text else ""
+        seed_lines = []
+        if loop_goal:
+            seed_lines.append(f"**This loop's goal:** {loop_goal}")
+        if loop_serves:
+            seed_lines.append(f"**How this loop serves the core:** {loop_serves}")
+        if loop_outcome:
+            seed_lines.append(f"**Expected observable outcome:** {loop_outcome}")
+
+        ref_lines = []
+        if seed_text:
+            for ref in _seed_references(seed_text):
+                if not ref["rationale"]:
+                    continue
+                if ref["none_escape"]:
+                    ref_lines.append(f"- None — {ref['rationale']}")
+                else:
+                    ref_lines.append(f"- {ref['target']} — {ref['rationale']}")
+        if ref_lines:
+            seed_lines.append("**Loop references and why:**")
+            seed_lines.extend(ref_lines)
+        if seed_lines:
+            lines.append("")
+            lines.extend(seed_lines)
+        return "\n".join(lines)
+    except Exception:
+        # R4: never break next/dispatch_prompt over the core.
+        return ""
+
+
 def dispatch_prompt(stage, state, cfg, ws):
     loop = state["loop"]
     bolt = state["bolt"]
@@ -1536,6 +1673,11 @@ def dispatch_prompt(stage, state, cfg, ws):
     loop_s = f"loop_{loop:02d}"
     bolt_s = f"bolt_{bolt:02d}"
     parts = [f"DISPATCH_WORKER [{stage}]", ""]
+    # The North Star is injected context for every stage: the first thing the
+    # worker reads. It grants no file access and widens no stage's inputs.
+    north_star = build_north_star_block(ws)
+    if north_star:
+        parts += [north_star, ""]
     if stage == "SCAN":
         parts += [
             "Role: scanner",
@@ -1847,6 +1989,26 @@ def cmd_doctor(ws, args):
                 fails.append("approvers")
             else:
                 line("PASS", "approvers", f"{len(approvers)} approver(s), all non-AI")
+
+    # 11. project core (R3): complete, and core.md matches the render
+    try:
+        have_core = ws.core_md_path.exists() or ws.core_json_path.exists()
+        core_ok, core_errors = validate_core(ws)
+        if not have_core:
+            line("WARN", "core", "not defined yet — run the core interview (python .loops/loops.py next)")
+            warns.append("core")
+        elif core_ok:
+            line("PASS", "core", "valid — core.json complete, core.md matches the render")
+        else:
+            line(
+                "FAIL",
+                "core",
+                f"{len(core_errors)} problem(s): {core_errors[0]}",
+            )
+            fails.append("core")
+    except Exception as exc:
+        line("FAIL", "core", f"could not be checked: {exc}")
+        fails.append("core")
 
     if fails:
         sys.exit(EXIT_FAIL)
@@ -3590,6 +3752,16 @@ def cmd_close_loop(ws, args):
     with open(hist / "state.json", "w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=2, sort_keys=True)
         fh.write("\n")
+
+    # 4b. Archive the core that governed this loop (copy, never move: the
+    # project keeps its core across loops). A workspace with no core closes
+    # exactly as before.
+    for src in (ws.core_md_path, ws.core_json_path):
+        try:
+            if src.exists():
+                shutil.copy2(str(src), str(hist / src.name))
+        except OSError as exc:
+            sys.stderr.write(f"warning: close-loop: could not archive {src.name} ({exc})\n")
 
     if args.next:
         state["loop"] = loop + 1

@@ -1,6 +1,7 @@
 """Synthetic hook-payload tests for loops_harness/payload/core/hooks/devin_guard.py."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -23,11 +24,15 @@ class GuardCase(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_guard(self, mode, payload):
+    def run_guard(self, mode, payload, worker=False):
+        env = dict(os.environ)
+        env.pop("LOOPS_MODE", None)
+        if worker:
+            env["LOOPS_MODE"] = "worker"
         return subprocess.run(
             [sys.executable, str(GUARD), mode],
             input=json.dumps(payload), capture_output=True, text=True,
-            cwd=self.repo,
+            cwd=self.repo, env=env,
         )
 
     def payload(self, command=None, file_path=None, session="s1", prompt="p1"):
@@ -98,6 +103,42 @@ class GuardCase(unittest.TestCase):
     def test_spec_write_allowed_before_freeze(self):
         r = self.run_guard("write-guard", self.payload(file_path=".loops/artifacts/04_spec.md"))
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    # --- the project core: human-owned, worker-proof ----------------------------
+
+    def test_core_writes_blocked_in_worker_mode(self):
+        for path in [".loops/core.md", ".loops/core.json",
+                     str(self.ws / "core.md"), str(self.ws / "core.json")]:
+            r = self.run_guard("write-guard", self.payload(file_path=path), worker=True)
+            self.assertEqual(r.returncode, 2, f"{path} must be blocked in worker mode")
+            self.assertIn("human-owned", r.stderr)
+            self.assertIn("workers never edit the project core", r.stderr)
+
+    def test_core_writes_allowed_in_human_session(self):
+        # The orchestrator drafts the core from the user's answers; that is the
+        # designed exception to "the CLI is the only writer".
+        for path in [".loops/core.md", ".loops/core.json"]:
+            r = self.run_guard("write-guard", self.payload(file_path=path))
+            self.assertEqual(r.returncode, 0, f"{path}: {r.stderr}")
+
+    def test_core_schema_is_tooling_not_protected(self):
+        r = self.run_guard("write-guard", self.payload(file_path=".loops/core.schema.json"),
+                           worker=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_state_json_blocked_in_both_modes(self):
+        for worker in (False, True):
+            r = self.run_guard("write-guard", self.payload(file_path=".loops/state.json"),
+                               worker=worker)
+            self.assertEqual(r.returncode, 2, f"worker={worker}")
+
+    def test_exec_redirect_to_core_blocked_in_worker_mode(self):
+        r = self.run_guard("exec-guard",
+                           self.payload(command="echo x > .loops/core.json"), worker=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("human-owned", r.stderr)
+        r = self.run_guard("exec-guard", self.payload(command="echo x > .loops/core.md"))
+        self.assertEqual(r.returncode, 0, "a human session may draft the core")
 
     def test_normal_files_allowed(self):
         for p in ["src/app.py", ".loops/artifacts/01_sinais.md", "README.md"]:

@@ -13,6 +13,7 @@ approver validation is the primary enforcement; this hook is a second line.
 """
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -60,6 +61,11 @@ def spec_is_frozen(ws):
         return False
 
 
+def worker_mode():
+    """True in an isolated worker sub-session (LOOPS_MODE=worker)."""
+    return os.environ.get("LOOPS_MODE") == "worker"
+
+
 def protected_path_reason(path_str, ws):
     """Return a block reason if path_str names a protected file, else None."""
     p = path_str.replace("\\", "/")
@@ -75,6 +81,11 @@ def protected_path_reason(path_str, ws):
         return "audit.log is tamper-evident and owned by the loops.py CLI"
     if rel.startswith("history/"):
         return "history/ is immutable archive; never modify it"
+    # The core is the human's innermost ring. In the main human-steered
+    # session the orchestrator may draft it from the user's answers (that is
+    # the designed exception); workers never touch it.
+    if worker_mode() and rel in ("core.md", "core.json"):
+        return f"{rel} is human-owned; workers never edit the project core"
     if rel == "artifacts/04_spec.md" and spec_is_frozen(ws):
         return "04_spec.md is frozen (spec_hash set); edits invalidate the digest"
     return None

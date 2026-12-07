@@ -33,6 +33,21 @@ FIRST_DEFAULT_CONSTRAINT = (
     "Never modify .loops/artifacts/04_spec.md after human approval."
 )
 
+# The North Star block every dispatch prompt opens with (loops.build_north_star_block).
+NORTH_STAR_HEADER = "## Project North Star (read this before anything else)"
+CORE_ABOUT = "A test project exercising deterministic loops."
+CORE_SOLVES = "It keeps test loops small, inspectable, and tied to human approval."
+CORE_INNERMOST = "Human-steered loops with deterministic gates and isolated workers."
+CORE_INSPIRATION = "Unix pipelines"
+CORE_INSPIRATION_WHY = "They show that narrow contracts keep automation inspectable."
+CORE_ANTI = "Autonomous agents making human direction decisions"
+SEED_GOAL = "Build a demo app."
+SEED_SERVES = "Cuts a small deterministic slice toward the test project's core."
+SEED_OUTCOME = "App ships and runs."
+SEED_REFERENCE_WHY = "shows the scanner which constraints matter."
+
+ALL_STAGES = ["SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"]
+
 
 def load_state(target):
     with open(target / ".loops" / "state.json", "r", encoding="utf-8") as fh:
@@ -155,21 +170,21 @@ class LoopsTestCase(unittest.TestCase):
             "written_at": "",
             "approved_by": "",
             "last_revised": "",
-            "about": "A test project exercising deterministic loop orchestration.",
-            "solves": "It keeps test loops small, inspectable, and tied to human approval.",
-            "innermost_core": "Human-steered loops with deterministic gates and isolated workers.",
+            "about": CORE_ABOUT,
+            "solves": CORE_SOLVES,
+            "innermost_core": CORE_INNERMOST,
             "inspirations": [
                 {
-                    "name": "Unix pipelines",
+                    "name": CORE_INSPIRATION,
                     "what": "Small tools composed through explicit inputs and outputs.",
-                    "why": "They show that narrow contracts keep automation inspectable.",
+                    "why": CORE_INSPIRATION_WHY,
                     "take": "Prefer deterministic handoffs and plain-text artifacts.",
                     "leave": "Do not copy shell-specific implementation details.",
                 }
             ],
             "anti_inspirations": [
                 {
-                    "refuses": "Autonomous agents making human direction decisions",
+                    "refuses": CORE_ANTI,
                     "because": "Direction belongs to the human; the machine only enforces the process.",
                 }
             ],
@@ -190,12 +205,12 @@ class LoopsTestCase(unittest.TestCase):
         # sign-off fields that set_field can find.
         text = text.replace(
             "- **How this loop serves the core:** ",
-            "- **How this loop serves the core:** Cuts a small deterministic slice toward the test project's core.",
+            f"- **How this loop serves the core:** {SEED_SERVES}",
             1,
         )
         text = text.replace(
             "- **Core Problem / Goal:** ",
-            "- **Core Problem / Goal:** Build a demo app.",
+            f"- **Core Problem / Goal:** {SEED_GOAL}",
             1,
         )
         text = text.replace(
@@ -205,14 +220,14 @@ class LoopsTestCase(unittest.TestCase):
         )
         text = re.sub(
             r"^- \*\*Reference 1:\*\*.*$",
-            "- **Reference 1:** docs/example.md — *why:* shows the scanner which constraints matter.",
+            f"- **Reference 1:** docs/example.md — *why:* {SEED_REFERENCE_WHY}",
             text,
             count=1,
             flags=re.M,
         )
         text = text.replace(
             "- **Observable Outcome:**",
-            "- **Observable Outcome:** App ships and runs.",
+            f"- **Observable Outcome:** {SEED_OUTCOME}",
             1,
         )
         problems = loops_core.seed_missing_fields(text)
@@ -427,6 +442,10 @@ class TestLoopsFlow(LoopsTestCase):
         r = self.must("next")
         self.assertIn("DISPATCH_WORKER [BUILD]", r.stdout)
         self.assertIn(FIRST_DEFAULT_CONSTRAINT, r.stdout)
+        # Every dispatch prompt opens with the project North Star (the core is
+        # valid here — fill_seed wrote it).
+        self.assertIn(NORTH_STAR_HEADER, r.stdout)
+        self.assertIn(CORE_ABOUT, r.stdout)
         # restore GATE for the rest of the flow
         st["stage"] = "GATE"
         write_state(self.target, st)
@@ -460,6 +479,17 @@ class TestLoopsFlow(LoopsTestCase):
             (self.target / ".loops" / "history" / "loop_01" / "bolts" / "bolt_01.md").exists(),
             "history/loop_01/bolts/bolt_01.md should exist",
         )
+        # the core that governed the loop is archived beside state.json, and
+        # the live core survives the close (copied, never moved)
+        hist = self.target / ".loops" / "history" / "loop_01"
+        for name in ("core.md", "core.json"):
+            self.assertEqual(
+                (hist / name).read_bytes(),
+                (self.target / ".loops" / name).read_bytes(),
+                f"history/loop_01/{name} must match the live core",
+            )
+        self.assertTrue((self.target / ".loops" / "core.md").exists())
+        self.assertTrue((self.target / ".loops" / "core.json").exists())
         # freshly seeded 00_seed.md contains loop_02
         seed_text = (self.target / ".loops" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
         self.assertIn("loop_02", seed_text)
@@ -795,6 +825,100 @@ class TestLoopsFlow(LoopsTestCase):
         self.assertEqual(payload["role"], "scanner")
         self.assertEqual(payload["subagent_profile"], "loops-scanner")
         self.assertIn("DISPATCH_WORKER [SCAN]", payload["prompt"])
+        # The North Star is the first thing the worker reads, right after the
+        # header line and its blank line.
+        self.assertTrue(
+            payload["prompt"].startswith(
+                "DISPATCH_WORKER [SCAN]\n\n" + NORTH_STAR_HEADER + "\n"),
+            payload["prompt"][:200],
+        )
+        self.assertIn(CORE_ABOUT, payload["prompt"])
+        # ...and the stage lines survive unchanged after it.
+        self.assertIn("Role: scanner", payload["prompt"])
+        self.assertIn(
+            "Allowed inputs: .loops/artifacts/00_seed.md + existing codebase",
+            payload["prompt"],
+        )
+
+    def test_next_json_dispatch_without_core_has_no_north_star(self):
+        # R4: a workspace with no core (an install made mid-loop) still
+        # dispatches, and its prompt carries no North Star and no stray lines.
+        self.fill_seed()
+        self.must("seed")
+        (self.target / ".loops" / "core.json").unlink()
+        (self.target / ".loops" / "core.md").unlink()
+        r = self.run_cmd("next", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["directive"], "DISPATCH_WORKER")
+        self.assertNotIn("Project North Star", payload["prompt"])
+        self.assertTrue(
+            payload["prompt"].startswith("DISPATCH_WORKER [SCAN]\n\nRole: scanner"),
+            payload["prompt"][:200],
+        )
+
+    def test_north_star_injected_into_every_stage_prompt(self):
+        # The block reaches all seven workers — it is the first thing each
+        # reads, and it carries the core plus this loop's seed fields.
+        self.fill_seed()
+        self.must("seed")
+        state = load_state(self.target)
+        prompts = {}
+        for stage in ALL_STAGES:
+            state["stage"] = stage
+            state["awaiting_human"] = False
+            write_state(self.target, state)
+            r = self.run_cmd("next", "--json")
+            self.assertEqual(r.returncode, 0, f"{stage}: {r.stderr}")
+            prompt = json.loads(r.stdout)["prompt"]
+            prompts[stage] = prompt
+            self.assertTrue(
+                prompt.startswith(f"DISPATCH_WORKER [{stage}]\n\n{NORTH_STAR_HEADER}\n"),
+                f"{stage}: North Star must follow the header: {prompt[:200]!r}",
+            )
+            for needle in (CORE_ABOUT, CORE_SOLVES, CORE_INNERMOST,
+                           CORE_INSPIRATION, CORE_INSPIRATION_WHY,
+                           CORE_ANTI,
+                           f"**This loop's goal:** {SEED_GOAL}",
+                           f"**How this loop serves the core:** {SEED_SERVES}",
+                           f"**Expected observable outcome:** {SEED_OUTCOME}",
+                           f"**Loop references and why:**\n- docs/example.md — {SEED_REFERENCE_WHY}"):
+                self.assertIn(needle, prompt, f"{stage}: missing {needle!r}")
+        # Deterministic: the same state renders the same prompt.
+        state["stage"] = "BUILD"
+        write_state(self.target, state)
+        again = json.loads(self.run_cmd("next", "--json").stdout)["prompt"]
+        self.assertEqual(again, prompts["BUILD"])
+
+    def test_north_star_does_not_widen_review_inputs(self):
+        # The North Star is injected context, never a file-access grant.
+        self.fill_seed()
+        self.must("seed")
+        state = load_state(self.target)
+        state["stage"] = "REVIEW"
+        state["awaiting_human"] = False
+        write_state(self.target, state)
+        prompt = json.loads(self.run_cmd("next", "--json").stdout)["prompt"]
+        self.assertIn("Inspect ONLY:", prompt)
+        self.assertIn("and .loops/artifacts/04_spec.md", prompt)
+        self.assertNotIn(".loops/core.md", prompt)
+        self.assertNotIn(".loops/core.json", prompt)
+
+    def test_north_star_empty_when_core_malformed(self):
+        # R4: a malformed core degrades to no block instead of crashing `next`.
+        self.fill_seed()
+        self.must("seed")
+        (self.target / ".loops" / "core.json").write_text("{ not json\n", encoding="utf-8")
+        state = load_state(self.target)
+        state["stage"] = "SPEC"
+        state["awaiting_human"] = False
+        write_state(self.target, state)
+        r = self.run_cmd("next", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        prompt = json.loads(r.stdout)["prompt"]
+        self.assertNotIn("Project North Star", prompt)
+        self.assertTrue(prompt.startswith("DISPATCH_WORKER [SPEC]\n\nRole: specifier"), prompt[:200])
 
     def test_next_json_run_local(self):
         # GATE with configured gates: RUN_LOCAL
