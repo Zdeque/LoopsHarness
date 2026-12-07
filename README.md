@@ -1,6 +1,22 @@
-# LOOPS
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon-dark.svg">
+    <img src="assets/icon-light.svg" alt="A hydrogen atom — one core, one loop" width="110">
+  </picture>
 
-**A human-steered engineering harness for AI agents.** LOOPS is a deterministic, zero-dependency Python state machine that forces agent-driven development through the checkpoints where a person actually decides: scope, prototype, spec, ship, and what happens next.
+  <h1>LOOPS</h1>
+
+  <p><strong>A human-steered engineering harness for AI agents.</strong></p>
+
+  <p>
+    <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-6D28D9"></a>
+    <img alt="Python 3.10+ · standard library only" src="https://img.shields.io/badge/python%203.10%2B-stdlib%20only-6D28D9">
+  </p>
+</div>
+
+One nucleus, one electron, one loop — the hydrogen atom on the tin is the method: find the innermost core of what you're building, then orbit it one loop at a time.
+
+**LOOPS is a deterministic, zero-dependency Python state machine** that forces agent-driven development through the checkpoints where a person actually decides: scope, prototype, spec, ship, and what happens next.
 
 ```
 pip install nothing — it's just Python. Standard library only.
@@ -187,3 +203,8 @@ Installed with `--platform devin` (the default), you also get:
 
 - Standard library only in `core/`, `install.py` and `core/hooks/` — nothing to vendor, nothing to upgrade, nothing to break.
 - Supports Python 3.10+ on Linux, macOS, and Windows.
+- The hydrogen atom is the method: one core, one loop at a time.
+
+## License
+
+[MIT](LICENSE) © 2026 Melquisedeque
