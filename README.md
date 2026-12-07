@@ -206,6 +206,7 @@ Installed with `--platform devin` (the default), you also get:
 | `next [--json]` | print the next directive |
 | `advance` | validate outputs and move forward |
 | `gate` | hash check → scope check → gates → plugins → evidence |
+| `core [--check] [--render-md]` | validate or render .loops/core.md from .loops/core.json |
 | `seed` | validate the seed, enter SCAN |
 | `choose --option X` | record the scope decision |
 | `proto --action refine\|pivot\|lock` | iterate, archive-and-restart, or freeze the prototype |

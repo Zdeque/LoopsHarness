@@ -62,6 +62,9 @@ def refresh_tooling(target):
     schema_dest = target / ".loops" / "config.schema.json"
     copy_file(CORE_DIR / "config.schema.json", schema_dest, overwrite=True)
 
+    core_schema_dest = target / ".loops" / "core.schema.json"
+    copy_file(CORE_DIR / "core.schema.json", core_schema_dest, overwrite=True)
+
     plugin_dest = target / ".loops" / "plugins" / "web_visual.py"
     copy_file(PLUGINS_DIR / "web_visual.py", plugin_dest, overwrite=True)
 

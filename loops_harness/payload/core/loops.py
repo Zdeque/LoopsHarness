@@ -139,6 +139,18 @@ class Workspace:
         return self.workspace / "audit.log"
 
     @property
+    def core_md_path(self):
+        return self.workspace / "core.md"
+
+    @property
+    def core_json_path(self):
+        return self.workspace / "core.json"
+
+    @property
+    def core_schema_path(self):
+        return self.workspace / "core.schema.json"
+
+    @property
     def artifacts_dir(self):
         return self.workspace / "artifacts"
 
@@ -1017,6 +1029,263 @@ def validate_artifact(ws, name, loop, bolt=None, require_files=False):
 
 
 # --------------------------------------------------------------------------- #
+# Project core (R3/R5)
+#
+# R3: core.json is the source of truth; core.md is its deterministic render.
+# Drift means "differs from the render" — exact string equality, not fuzzy
+# name-matching. R5: core.schema.json is documentation/reference only; the
+# validation below is hand-rolled stdlib code — no jsonschema import.
+# --------------------------------------------------------------------------- #
+
+# The exact fix command cited in every core validation error that --render-md
+# repairs. Kept literal (not py_launcher()) so render_core_md stays a pure
+# function of its input data.
+CORE_RENDER_FIX = 'python .loops/loops.py core --render-md --approved-by "<Name>"'
+
+CORE_INTERVIEW_HINT = (
+    "the core interview must happen: ask the human what the project is about, "
+    "what it solves, what survives the stripping test, and which references "
+    "guide it (with the why)"
+)
+
+# Interview guidance appended to each required-string error so an orchestrator
+# can run the core interview straight from the diagnostics.
+CORE_REQUIRED_STRINGS = [
+    ("project", "what is this project called?"),
+    ("written_at", f"when was the core first written (YYYY-MM-DD)? Stamp it with: {CORE_RENDER_FIX}"),
+    ("approved_by", f"who approved the core? Stamp it with: {CORE_RENDER_FIX}"),
+    ("last_revised", f"when was the core last revised? Stamp it with: {CORE_RENDER_FIX}"),
+    ("about", "what is this project — identity, not a feature list?"),
+    ("solves", "what pain justifies this project, and for whom?"),
+    ("innermost_core", "what survives every cut of the stripping test?"),
+]
+
+CORE_INSPIRATION_FIELDS = [
+    ("name", "what is this reference called?"),
+    ("what", "what is it, in one line?"),
+    ("why", "why does this reference matter to the project?"),
+    ("take", "what does the project take from it?"),
+    ("leave", "what does the project leave behind?"),
+]
+
+CORE_ANTI_FIELDS = [
+    ("refuses", "what does the project refuse to become?"),
+    ("because", "why does it refuse that?"),
+]
+
+CORE_INSPIRATIONS_GUIDANCE = (
+    "name at least one reference that inspires the project, with the why — "
+    "a reference without its why is decoration"
+)
+
+CORE_ANTI_GUIDANCE = (
+    "name at least one thing this project refuses to become, and why — "
+    "negative space is design"
+)
+
+
+def _core_placeholder(value):
+    """True if a stripped string consists entirely of <...> tokens.
+
+    Values that merely contain angle brackets inside real prose do not count.
+    """
+    return bool(re.fullmatch(r"(<[^>]*>\s*)+", value.strip()))
+
+
+def render_core_md(data):
+    """Deterministic render of core.md from parsed core.json data (R3).
+
+    core.json is the source of truth; core.md is valid exactly when it equals
+    this render byte-for-byte. Pure: same input -> byte-identical output,
+    ending in exactly one trailing newline. Expects validated data.
+    """
+    lines = []
+    lines.append("# Project Core — The Innermost Ring")
+    lines.append("")
+    lines.append(f"- **Project:** `{data['project'].strip()}`")
+    lines.append(f"- **Written At:** `{data['written_at'].strip()}`")
+    lines.append(f"- **Approved By:** `{data['approved_by'].strip()}`")
+    lines.append(f"- **Last Revised:** `{data['last_revised'].strip()}`")
+    lines.append("")
+    lines.append(
+        "<!-- This file is the project's innermost ring. It is written once, "
+        "revised rarely, and read by every agent — the single exception to "
+        "stage input isolation. The human owns it."
+    )
+    lines.append("")
+    lines.append(
+        "This file is a deterministic render of `.loops/core.json` — do not "
+        "edit it by hand: hand edits fail validation. Edit the JSON instead "
+        f"and re-render with `{CORE_RENDER_FIX}`. -->"
+    )
+    lines.append("")
+    lines.append("## 1. What This Project Is About")
+    lines.append("")
+    lines.append(data["about"].strip())
+    lines.append("")
+    lines.append("## 2. What It Solves")
+    lines.append("")
+    lines.append(data["solves"].strip())
+    lines.append("")
+    lines.append("## 3. The Innermost Core")
+    lines.append("")
+    lines.append("**What survives every cut:**")
+    lines.append("")
+    lines.append(data["innermost_core"].strip())
+    lines.append("")
+    lines.append("## 4. Inspirations — With the Why")
+    lines.append("")
+    for i, entry in enumerate(data["inspirations"], 1):
+        lines.append(f"### Inspiration {i}: `{entry['name'].strip()}`")
+        lines.append(f"- **What it is:** {entry['what'].strip()}")
+        lines.append(f"- **Why it inspires:** {entry['why'].strip()}")
+        lines.append(f"- **What to take:** {entry['take'].strip()}")
+        lines.append(f"- **What to leave behind:** {entry['leave'].strip()}")
+        lines.append("")
+    lines.append("## 5. Anti-Inspirations")
+    lines.append("")
+    for entry in data["anti_inspirations"]:
+        lines.append(
+            f"- **Refuses:** {entry['refuses'].strip()}"
+            f" — *because:* {entry['because'].strip()}"
+        )
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _core_field_error(errors, data, key, guidance, path):
+    """Append one error if data[key] is missing, not a string, empty, or an
+    unresolved <...> placeholder. Never raises."""
+    if key not in data:
+        errors.append(f"core.json: {path} is missing — {guidance}")
+        return
+    val = data[key]
+    if not isinstance(val, str):
+        errors.append(f"core.json: {path} must be a string, got {type(val).__name__} — {guidance}")
+        return
+    if not val.strip():
+        errors.append(f"core.json: {path} is empty — {guidance}")
+        return
+    if _core_placeholder(val):
+        errors.append(f"core.json: {path} is an unresolved placeholder — {guidance}")
+
+
+def validate_core_data(data, errors):
+    """Append field-level errors for parsed core.json data (a dict). Never raises."""
+    for key, guidance in CORE_REQUIRED_STRINGS:
+        _core_field_error(errors, data, key, guidance, key)
+    # inspirations: list of >= 1 objects with five non-empty strings each
+    if "inspirations" not in data:
+        errors.append(f"core.json: inspirations is missing — {CORE_INSPIRATIONS_GUIDANCE}")
+    elif not isinstance(data["inspirations"], list):
+        errors.append(
+            f"core.json: inspirations must be a list, got {type(data['inspirations']).__name__}"
+            f" — {CORE_INSPIRATIONS_GUIDANCE}"
+        )
+    elif not data["inspirations"]:
+        errors.append(f"core.json: inspirations is empty — {CORE_INSPIRATIONS_GUIDANCE}")
+    else:
+        for i, entry in enumerate(data["inspirations"]):
+            if not isinstance(entry, dict):
+                errors.append(
+                    f"core.json: inspirations[{i}] must be an object, got {type(entry).__name__}"
+                    f" — {CORE_INSPIRATIONS_GUIDANCE}"
+                )
+                continue
+            for key, guidance in CORE_INSPIRATION_FIELDS:
+                _core_field_error(errors, entry, key, guidance, f"inspirations[{i}].{key}")
+    # anti_inspirations: list of >= 1 objects with refuses/because
+    if "anti_inspirations" not in data:
+        errors.append(f"core.json: anti_inspirations is missing — {CORE_ANTI_GUIDANCE}")
+    elif not isinstance(data["anti_inspirations"], list):
+        errors.append(
+            f"core.json: anti_inspirations must be a list, got {type(data['anti_inspirations']).__name__}"
+            f" — {CORE_ANTI_GUIDANCE}"
+        )
+    elif not data["anti_inspirations"]:
+        errors.append(f"core.json: anti_inspirations is empty — {CORE_ANTI_GUIDANCE}")
+    else:
+        for i, entry in enumerate(data["anti_inspirations"]):
+            if not isinstance(entry, dict):
+                errors.append(
+                    f"core.json: anti_inspirations[{i}] must be an object, got {type(entry).__name__}"
+                    f" — {CORE_ANTI_GUIDANCE}"
+                )
+                continue
+            for key, guidance in CORE_ANTI_FIELDS:
+                _core_field_error(errors, entry, key, guidance, f"anti_inspirations[{i}].{key}")
+
+
+def validate_core(ws):
+    """Validate .loops/core.json and .loops/core.md. Never raises.
+
+    Returns (ok, errors). Errors are actionable and ordered logically:
+    missing files first, then core.json fields, then the R3 drift check
+    (core.md must equal render_core_md(core.json data) byte-for-byte).
+    """
+    errors = []
+    data = None
+    md_text = None
+
+    # --- core.json exists, is non-empty, parses ---
+    json_text = None
+    if not ws.core_json_path.exists():
+        errors.append(f"core.json: missing — {CORE_INTERVIEW_HINT}")
+    else:
+        try:
+            json_text = ws.core_json_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"core.json: cannot read ({exc}) — {CORE_INTERVIEW_HINT}")
+        except UnicodeDecodeError as exc:
+            errors.append(f"core.json: not valid UTF-8 ({exc}) — rewrite it as UTF-8 JSON")
+    if json_text is not None:
+        if not json_text.strip():
+            errors.append(f"core.json: file is empty — {CORE_INTERVIEW_HINT}")
+        else:
+            try:
+                data = json.loads(json_text)
+            except json.JSONDecodeError as exc:
+                errors.append(
+                    f"core.json: invalid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"
+                    " — fix the syntax so the core interview answers can live here"
+                )
+            else:
+                if not isinstance(data, dict):
+                    errors.append(
+                        f"core.json: top-level value must be an object, got {type(data).__name__}"
+                        f" — {CORE_INTERVIEW_HINT}"
+                    )
+                    data = None
+
+    # --- core.md exists and is non-empty ---
+    if not ws.core_md_path.exists():
+        errors.append(f"core.md: missing — render it from core.json with: {CORE_RENDER_FIX}")
+    else:
+        try:
+            md_text = ws.core_md_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"core.md: cannot read ({exc})")
+        except UnicodeDecodeError as exc:
+            errors.append(f"core.md: not valid UTF-8 ({exc}) — rewrite it as UTF-8 markdown")
+        if md_text is not None and not md_text.strip():
+            errors.append(f"core.md: file is empty — render it from core.json with: {CORE_RENDER_FIX}")
+            md_text = None
+
+    # --- core.json fields ---
+    if data is not None:
+        validate_core_data(data, errors)
+
+    # --- R3 drift check: exact equality with the deterministic render ---
+    if data is not None and not errors and md_text is not None:
+        if md_text != render_core_md(data):
+            errors.append(
+                "core.md: differs from the deterministic render of core.json — "
+                f"do not edit core.md by hand; fix with: {CORE_RENDER_FIX}"
+            )
+
+    return (not errors, errors)
+
+
+# --------------------------------------------------------------------------- #
 # Worker guard
 # --------------------------------------------------------------------------- #
 
@@ -1498,6 +1767,78 @@ def cmd_doctor(ws, args):
 
     if fails:
         sys.exit(EXIT_FAIL)
+
+
+def cmd_core(ws, args):
+    """Validate the project core, or stamp core.json and render core.md from it."""
+    if getattr(args, "render_md", False):
+        # --render-md writes the human-owned core files: refused in worker mode.
+        check_worker_guard()
+        cfg = load_config(ws)
+        approver = require_approver(ws, args, cfg)
+        if not ws.core_json_path.exists():
+            die(f"core: core.json is missing — {CORE_INTERVIEW_HINT}", EXIT_FAIL)
+        try:
+            json_text = ws.core_json_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            die(f"core: cannot read core.json ({exc})", EXIT_FAIL)
+        except UnicodeDecodeError as exc:
+            die(f"core: core.json is not valid UTF-8 ({exc}) — rewrite it as UTF-8 JSON", EXIT_FAIL)
+        if not json_text.strip():
+            die(f"core: core.json is empty — {CORE_INTERVIEW_HINT}", EXIT_FAIL)
+        try:
+            data = json.loads(json_text)
+        except json.JSONDecodeError as exc:
+            die(
+                f"core: core.json is invalid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"
+                " — fix the syntax before rendering",
+                EXIT_FAIL,
+            )
+        if not isinstance(data, dict):
+            die(f"core: core.json top-level value must be an object, got {type(data).__name__}", EXIT_FAIL)
+
+        # Stamp the approval metadata. written_at is filled only when empty or
+        # an unresolved placeholder — an existing written_at is never overwritten.
+        today = _dt.datetime.now(_dt.timezone.utc).date().isoformat()
+        data["approved_by"] = approver
+        data["last_revised"] = today
+        written_at = data.get("written_at")
+        if written_at is None or (
+            isinstance(written_at, str)
+            and (not written_at.strip() or _core_placeholder(written_at))
+        ):
+            data["written_at"] = today
+
+        # Validate the stamped data in memory (every field check except the
+        # core.md drift check). Invalid -> print the errors, write nothing.
+        errors = []
+        validate_core_data(data, errors)
+        if errors:
+            for e in errors:
+                sys.stderr.write(f"error: {e}\n")
+            sys.exit(EXIT_FAIL)
+
+        tmp = ws.core_json_path.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp, ws.core_json_path)
+        tmp_md = ws.core_md_path.with_suffix(".md.tmp")
+        with open(tmp_md, "w", encoding="utf-8") as fh:
+            fh.write(render_core_md(data))
+        os.replace(tmp_md, ws.core_md_path)
+        audit(ws, "CORE_UPDATED", approved_by=approver)
+        print(f"core: core.json stamped (approved_by={approver}, last_revised={today}); core.md rendered")
+        return
+
+    # bare `core` / `core --check`: read-only, allowed in worker mode
+    ok, errors = validate_core(ws)
+    if ok:
+        print("core: valid — core.json complete, core.md matches the deterministic render")
+        return
+    for e in errors:
+        sys.stderr.write(f"error: {e}\n")
+    sys.exit(EXIT_FAIL)
 
 
 def _pending_command(state):
@@ -3196,6 +3537,12 @@ def build_parser():
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     sub.add_parser("doctor", help="Run health checks on the workspace.")
+    s = sub.add_parser("core", help="Validate the project core, or render core.md from core.json.")
+    s.add_argument("--check", action="store_true",
+                   help="Validate .loops/core.json and .loops/core.md (the default).")
+    s.add_argument("--render-md", dest="render_md", action="store_true",
+                   help="Stamp core.json approval metadata and deterministically render core.md.")
+    s.add_argument("--approved-by", default=None, dest="approved_by")
     return p
 
 
@@ -3217,6 +3564,7 @@ COMMANDS = {
     "confirm-deploy": cmd_confirm_deploy,
     "reset-breaker": cmd_reset_breaker,
     "close-loop": cmd_close_loop,
+    "core": cmd_core,
 }
 
 

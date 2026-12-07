@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LOOPS project core",
+  "description": "Reference schema for .loops/core.json — the machine-readable source of truth for the project's innermost ring (.loops/core.md is its deterministic render). This file is documentation only: validation is hand-rolled inside loops.py (no jsonschema dependency). loops.py additionally rejects empty strings and unresolved <...> placeholders on every required field.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["project", "written_at", "approved_by", "last_revised", "about", "solves", "innermost_core", "inspirations", "anti_inspirations"],
+  "properties": {
+    "project": {
+      "type": "string",
+      "description": "Human-readable name of the project."
+    },
+    "written_at": {
+      "type": "string",
+      "description": "Date the core was first written (YYYY-MM-DD). Stamped by `loops.py core --render-md` when empty; never overwritten afterwards."
+    },
+    "approved_by": {
+      "type": "string",
+      "description": "Name of the human who approved the current revision. Stamped by `loops.py core --render-md --approved-by`."
+    },
+    "last_revised": {
+      "type": "string",
+      "description": "Date of the latest revision (YYYY-MM-DD). Re-stamped on every `loops.py core --render-md`."
+    },
+    "about": {
+      "type": "string",
+      "description": "What the project is — identity, not a feature list. One paragraph in plain language."
+    },
+    "solves": {
+      "type": "string",
+      "description": "The pain or absence that justifies the project's existence, and for whom."
+    },
+    "innermost_core": {
+      "type": "string",
+      "description": "What survives every cut of the stripping test — the irreducible essence of the project."
+    },
+    "inspirations": {
+      "type": "array",
+      "description": "References that inspire the project, each with its why. A reference without its why is decoration.",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "what", "why", "take", "leave"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What this reference is called."
+          },
+          "what": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What the reference is, in one line."
+          },
+          "why": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Why this reference matters to the project — why this one and not its obvious alternative."
+          },
+          "take": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What the project takes from it."
+          },
+          "leave": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What the project deliberately leaves behind."
+          }
+        }
+      }
+    },
+    "anti_inspirations": {
+      "type": "array",
+      "description": "What the project refuses to become, and why. Negative space is design.",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["refuses", "because"],
+        "properties": {
+          "refuses": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What the project refuses to become."
+          },
+          "because": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Why it refuses that."
+          }
+        }
+      }
+    }
+  }
+}
