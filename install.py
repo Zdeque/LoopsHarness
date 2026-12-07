@@ -91,26 +91,118 @@ def write_config(target, force):
     return True
 
 
+LOOPS_BLOCK_BEGIN = "<!-- LOOPS:BEGIN -->"
+LOOPS_BLOCK_END = "<!-- LOOPS:END -->"
+
+
+def install_agents_block(target):
+    """Install the LOOPS protocol into the target's AGENTS.md as a managed block.
+
+    The block is appended to an existing AGENTS.md, replaced in place if already
+    present, or a fresh AGENTS.md is created when none exists.
+    """
+    agents_src = TEMPLATES_DIR / "AGENTS.md"
+    block_inner = agents_src.read_text(encoding="utf-8").strip()
+    block = f"{LOOPS_BLOCK_BEGIN}\n\n{block_inner}\n\n{LOOPS_BLOCK_END}"
+    dest = target / "AGENTS.md"
+    if not dest.exists():
+        dest.write_text(block + "\n", encoding="utf-8")
+        return "created"
+    text = dest.read_text(encoding="utf-8")
+    begin = text.find(LOOPS_BLOCK_BEGIN)
+    end = text.find(LOOPS_BLOCK_END)
+    if begin != -1 and end != -1 and end > begin:
+        end += len(LOOPS_BLOCK_END)
+        new_text = text[:begin] + block + text[end:]
+        if new_text != text:
+            dest.write_text(new_text, encoding="utf-8")
+            return "replaced"
+        return "unchanged"
+    sep = "" if text.endswith("\n\n") or not text.strip() else "\n\n"
+    dest.write_text(text + sep + block + "\n", encoding="utf-8")
+    return "appended"
+
+
+def merge_hooks_json(target):
+    """Merge LOOPS hook entries into the target's .devin/hooks.v1.json.
+
+    Existing non-LOOPS entries are preserved; LOOPS entries already present are
+    not duplicated. Returns the merged config.
+    """
+    tpl_path = TEMPLATES_DIR / "devin" / "hooks.v1.json"
+    with open(tpl_path, "r", encoding="utf-8") as fh:
+        tpl = json.load(fh)
+    dest = target / ".devin" / "hooks.v1.json"
+    if dest.exists():
+        try:
+            with open(dest, "r", encoding="utf-8") as fh:
+                existing = json.load(fh)
+        except (json.JSONDecodeError, OSError):
+            backup = dest.with_suffix(".json.bak")
+            shutil.copy2(dest, backup)
+            print(f"warning: existing {dest} is not valid JSON; backed up to {backup}")
+            existing = {}
+    else:
+        existing = {}
+    merged = {}
+    for event in set(list(existing) + list(tpl)):
+        entries = list(existing.get(event, []))
+        for tpl_entry in tpl.get(event, []):
+            tpl_cmds = [h.get("command") for h in tpl_entry.get("hooks", [])]
+            already = False
+            for entry in entries:
+                entry_cmds = [h.get("command") for h in entry.get("hooks", [])]
+                if any(c in entry_cmds for c in tpl_cmds):
+                    already = True
+                    break
+            if not already:
+                entries.append(tpl_entry)
+        merged[event] = entries
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    return merged
+
+
+def ensure_gitignore_entry(target, entry):
+    """Append `entry` to the target's .gitignore if not already present."""
+    gi = target / ".gitignore"
+    lines = []
+    if gi.exists():
+        lines = gi.read_text(encoding="utf-8").splitlines()
+    if entry in [ln.strip() for ln in lines]:
+        return False
+    with open(gi, "a", encoding="utf-8") as fh:
+        if lines and lines[-1].strip():
+            fh.write("\n")
+        fh.write(entry + "\n")
+    return True
+
+
 def copy_platform_files(target, platform, force):
-    """Copy AGENTS.md and/or devin_playbook.md based on --platform."""
-    if platform in ("codex", "all"):
-        agents_src = TEMPLATES_DIR / "AGENTS.md"
-        agents_dest = target / "AGENTS.md"
-        if agents_dest.exists() and not force:
-            alt = target / ".loops" / "AGENTS.loops.md"
-            alt.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(agents_src, alt)
-            print(f"warning: {agents_dest} already exists; wrote merge copy to {alt}")
-        else:
-            shutil.copy2(agents_src, agents_dest)
+    """Install the AGENTS.md managed block and, for devin, the .devin/ files."""
+    result = install_agents_block(target)
+    print(f"AGENTS.md managed block: {result}")
     if platform in ("devin", "all"):
-        playbook_src = TEMPLATES_DIR / "devin_playbook.md"
-        playbook_dest = target / ".loops" / "devin_playbook.md"
-        playbook_dest.parent.mkdir(parents=True, exist_ok=True)
-        if playbook_dest.exists() and not force:
-            print(f"warning: {playbook_dest} already exists; skipping (use --force to overwrite)")
-        else:
-            shutil.copy2(playbook_src, playbook_dest)
+        devin_src = TEMPLATES_DIR / "devin"
+        devin_dest = target / ".devin"
+        # skill
+        copy_file(devin_src / "skills" / "loops" / "SKILL.md",
+                  devin_dest / "skills" / "loops" / "SKILL.md", overwrite=True)
+        # agent profiles
+        agents_dir = devin_src / "agents"
+        if agents_dir.is_dir():
+            for f in sorted(agents_dir.glob("loops-*.md")):
+                copy_file(f, devin_dest / "agents" / f.name, overwrite=True)
+        # hook guard script -> .loops/hooks/devin_guard.py
+        copy_file(CORE_DIR / "hooks" / "devin_guard.py",
+                  target / ".loops" / "hooks" / "devin_guard.py",
+                  executable=True, overwrite=True)
+        # hooks.v1.json merged, never overwritten
+        merge_hooks_json(target)
+        # gitignore for approval records
+        ensure_gitignore_entry(target, ".loops/.approvals/")
 
 
 def run_init(target):

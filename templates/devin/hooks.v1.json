@@ -1,0 +1,24 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^exec$",
+      "hooks": [
+        { "type": "command", "command": "python .loops/hooks/devin_guard.py exec-guard" }
+      ]
+    },
+    {
+      "matcher": "^(edit|write|apply_patch)$",
+      "hooks": [
+        { "type": "command", "command": "python .loops/hooks/devin_guard.py write-guard" }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "^ask_user_question$",
+      "hooks": [
+        { "type": "command", "command": "python .loops/hooks/devin_guard.py record" }
+      ]
+    }
+  ]
+}
