@@ -18,9 +18,7 @@ One nucleus, one electron, one loop — the hydrogen atom on the tin is the meth
 
 **LOOPS is a deterministic, zero-dependency Python state machine** that forces agent-driven development through the checkpoints where a person actually decides: scope, prototype, spec, ship, and what happens next.
 
-```
-pip install nothing — it's just Python. Standard library only.
-```
+Zero runtime dependencies. The package is pure standard-library Python — and the copy it embeds in your project needs nothing but Python itself.
 
 ## The problem it solves
 
@@ -61,6 +59,38 @@ python .loops/loops.py next --json
 
 The JSON says what happens next: `DISPATCH_WORKER` (with the worker's verbatim prompt), `RUN_LOCAL` (the exact gate command), or `WAIT_HUMAN` — a structured question with one recommended option and the exact CLI command each choice maps to. On Devin CLI/Desktop these become real `ask_user_question` prompts; on any other platform they are plain text a human or agent can follow.
 
+One checkpoint, as it actually feels:
+
+```
+agent:  The scan is ready. Three slices, one recommended:
+
+          1. Option B — "CLI-first proof" (recommended)
+             smallest cut that tests the core: zero-install enforcement
+          2. Option A — "Full web app"
+          3. Option C — "Plugin API first"
+          4. Something else
+
+you:    why B?
+agent:  Your core says the value is in the rules biting, not the UI.
+        B puts a working gate in your hands in one bolt. A spends the
+        loop on the shell around it.
+
+you:    1
+agent:  [runs] choose --option "B" --approved-by "Ana Silva"
+```
+
+You are never presented with a finished plan to rubber-stamp. You are presented with a small number of real options, one recommendation, and the reasoning — and the machine records what you picked, under your name.
+
+## The innermost ring
+
+Enforcement is half the design. The other half is *what the enforcement serves*.
+
+Before the first loop runs, the orchestrator interviews you for the project's **core** — what it is about, what it solves, and what survives the stripping test: *cut features, polish, platforms, one at a time — is it still itself?* Whatever survives every cut is the core. Inspirations are interrogated the same way — not just *what* inspires you, but *why this one and not its obvious alternative*, what to take, what to leave behind. A reference without its why is decoration.
+
+The result lives in `.loops/core.md` + `.loops/core.json` — written once per project, owned by you, and the **single exception to worker isolation**: every worker reads it before anything else. It never widens what a worker may do; it tells them *why* they are doing it. Agents stop guessing, and the assumptions section of every artifact shrinks.
+
+Then each loop's seed answers one question above all: *how does this loop serve the core?* A loop that cannot answer is not ready to run.
+
 ## Quick start
 
 ```bash
@@ -73,7 +103,7 @@ git init && git add -A && git commit -m "start"   # the scope check needs git
 
 Then hand the first steps to your agent. On Devin CLI/Desktop, `/loops` is already installed and will:
 
-1. **Interview you for the core, once** — what is this project about, what does it solve, and what lies at its innermost ring: the part that survives every cut. It challenges your answers ("if this were removed, is the project still itself?"), extracts the *why* of every inspiration, and drafts `.loops/core.md` + `.loops/core.json` — the open reference every worker reads before anything, so agents stop guessing and assumptions shrink.
+1. **Interview you for the core** — once per project; see *The innermost ring* above.
 2. **Interview you for the loop's seed** — shorter: what *this* loop cuts toward the core, who it's for, how you'll know it worked. It drafts `00_seed.md` for you to correct and approve.
 3. **Propose your gate commands** — it inspects your stack (`package.json`, `pyproject.toml`, `Makefile`) and suggests concrete lint/test/build entries for `config.json`, which you confirm before they're written.
 
@@ -91,7 +121,7 @@ export LOOPS_APPROVER="Ana Silva"
 
 ## Configuring your project
 
-`.loops/config.json` is the one file you edit by hand:
+You don't write `.loops/config.json` by hand. During onboarding the agent inspects your stack and *proposes* the gate commands; you correct and confirm, it types. What ships is a blank, safe default — so here is what you are looking at when you review the proposal:
 
 ```json
 {
@@ -106,16 +136,21 @@ export LOOPS_APPROVER="Ana Silva"
     {"name": "Build", "cmd": "make build", "timeout_sec": 600}
   ],
   "plugins": [
-    {"name": "web_visual", "enabled": false,
-     "cmd": "{python} .loops/plugins/web_visual.py --base-url http://localhost:3000"}
+    {"name": "visual_proof", "enabled": false,
+     "cmd": "{python} .loops/plugins/web_visual.py --urls / --viewports 1440x900,390x844"}
+  ],
+  "worker_constraints": [
+    "Never modify .loops/artifacts/04_spec.md after human approval.",
+    "Keep each Bolt focused on the files listed in 04_spec.md Section 4."
   ]
 }
 ```
 
-- `{python}` expands to the running interpreter — gate commands stay portable across Linux, macOS and Windows.
-- **Blank commands mean "not configured"** and `gate` exits 4 — the machine never treats a missing check as a passed one.
-- `scope_check` diffs each bolt against `bolt_base` (the commit where the bolt started) and needs a git repo; the approvers allowlist is optional but recommended on multi-user projects.
-- The optional `web_visual` plugin needs Playwright (`pip install playwright && playwright install chromium`) and screenshots your pages across viewports and color schemes, failing on horizontal overflow, console errors, and HTTP errors.
+- **`gates`** — your project's real lint/test/build commands. `{python}` expands to the running interpreter, so commands stay portable across Linux, macOS and Windows. Per-gate `timeout_sec` overrides `gate_timeout_sec`; a timeout is a failure, never a pass. **Blank commands mean "not configured"** and `gate` exits 4 — the machine never treats a missing check as a passed one.
+- **`scope_check`** diffs each bolt against `bolt_base` (the commit where the bolt started) and needs a git repo.
+- **`approvers`** — optional allowlist of names accepted in `--approved-by`; recommended on multi-user projects.
+- **`worker_constraints`** — lines injected verbatim into every worker prompt. Your project's standing orders to its workers.
+- **`plugins`** — the optional `visual_proof` plugin needs Playwright (`pip install playwright && playwright install chromium`) and screenshots your pages across viewports and color schemes, failing on horizontal overflow, console errors, and HTTP errors.
 
 ## A bolt, end to end
 
