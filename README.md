@@ -1,98 +1,41 @@
-# LOOPS — Human-Steered Iterative Engineering Harness
+# LOOPS
 
-**LOOPS** is a deterministic Python orchestrator (zero external dependencies in the core) that builds software inside a **single agent platform** (Devin CLI/Desktop, Codex, or similar) while keeping **humans in control of every critical decision** and enforcing **fail-fast validation before production engineering**.
+**A human-steered engineering harness for AI agents.** LOOPS is a deterministic, zero-dependency Python state machine that forces agent-driven development through the checkpoints where a person actually decides: scope, prototype, spec, ship, and what happens next.
 
-## Core principles
-
-1. **Two concentric loops:**
-   - **Outer loop (`Loop 01`, `Loop 02`...):** the full product lifecycle (`SEED → SCAN → PROTOTYPE → SPEC → BUILD → PUBLISH → MEASURE`).
-   - **Inner loop (`Bolt 01`, `Bolt 02`...):** short, incremental production slices inside `BUILD`, each gated by automated checks, a blind review, and a human check-in.
-2. **Fail-fast before spec:** no production code is written until a disposable prototype has been tested and locked by the human.
-3. **Strict context isolation:** the orchestrator never writes code or reviews its own output. Every stage runs in a clean worker sub-session reading only the inputs its role allows.
-4. **Rules have mechanisms:** every written rule is enforced by code — a gate, a lint, a hash, or a hard exit code — not by good intentions.
-
-## Installation
-
-```bash
-python install.py /path/to/target-repo            # everything (AGENTS.md + .devin/)
-python install.py /path/to/target-repo --platform devin   # same as above
-python install.py /path/to/target-repo --platform codex   # no .devin/ files
+```
+pip install nothing — it's just Python. Standard library only.
 ```
 
-The installer is idempotent and safe to re-run (e.g. after upgrading the harness):
-it refreshes the tooling, preserves your `config.json`, artifacts and history,
-updates the managed `<!-- LOOPS:BEGIN -->` block inside your `AGENTS.md` in place,
-and merges — never overwrites — `.devin/hooks.v1.json`.
+## The problem it solves
 
-## Repository structure
+Ask an agent to build something and it will happily write a thousand lines before you have seen a single one — wrong scope, wrong assumptions, no way back short of "start over." The usual fixes are rituals written in a rules file: *ask before big decisions*, *prototype first*, *review the diff*. Rules written in prose are decoration. The agent follows them until it doesn't, and you can't tell afterward whether a check ran, passed, or was quietly skipped.
 
-```text
-loops-harness/
-├── README.md                   # this file
-├── install.py                  # injects LOOPS into any target repository
-├── core/
-│   ├── loops.py                # state machine, gates, approvals, audit chain, CLI
-│   ├── config.schema.json      # per-project gates and plugins schema
-│   └── hooks/
-│       └── devin_guard.py      # experimental Devin hook guard (stdlib only)
-├── plugins/
-│   └── web_visual.py           # optional Playwright plugin for web projects
-├── templates/
-│   ├── AGENTS.md               # the orchestrator protocol (managed block source)
-│   ├── style_guide.md          # writing rules for workers and artifacts
-│   ├── artifacts/              # Markdown templates (00_seed.md ... 09_next_loop.md)
-│   └── devin/
-│       ├── skills/loops/SKILL.md   # orchestrator skill for Devin CLI/Desktop
-│       ├── agents/loops-*.md       # seven worker subagent profiles
-│       └── hooks.v1.json           # hook wiring for devin_guard.py
-└── tests/                      # unittest suites (flow, guards, unit, install, docs)
+LOOPS turns those rituals into a state machine with teeth:
+
+- **The agent cannot skip ahead.** Every stage transition is validated by code — required artifacts, linted content, fresh work since the last attempt.
+- **The spec is frozen when you approve it.** A normalized SHA-256 digest is checked before every gate run. One edited character and the gate refuses to run (exit 2).
+- **Builders are fenced in.** Each work slice declares its files up front; the gate diffs against the slice's start commit and fails anything out of scope.
+- **Every human decision is recorded with your name** — and the CLI rejects names that look like an AI signing for you.
+- **Failures are loud and specific.** Unconfigured gates, missing git, hanging test commands: distinct exit codes, full raw logs per attempt, and an audit log that is hash-chained so tampering shows.
+
+## How it works
+
+Two concentric loops. The **outer loop** is a product lifecycle; the **inner loop** slices production work into bolts small enough to implement, gate, and blind-review in one worker pass:
+
+```
+SEED ──▶ SCAN ──▶ PROTOTYPE ──▶ SPEC ──▶ BUILD ──▶ PUBLISH ──▶ MEASURE ──▶ next loop
+ you    worker    worker+you    worker    bolts      worker     worker
+                   fail fast     you       you gate   you        facts
+                   before spec   freeze    & review   deploy     only
 ```
 
-An installed target repo looks like:
+Three roles, strictly separated:
 
-```text
-target-repo/
-├── AGENTS.md                   # your rules + the managed LOOPS block
-├── .devin/                     # (devin platform) skill, agent profiles, hooks
-└── .loops/
-    ├── loops.py                # the state machine CLI
-    ├── config.json             # your gates, plugins, timeouts, approvers
-    ├── state.json              # current stage/loop/bolt — CLI-owned, never edit
-    ├── audit.log               # hash-chained, tamper-evident event log
-    ├── hooks/devin_guard.py
-    ├── templates/              # pristine artifact templates + style guide
-    ├── prototypes/loop_XX/     # disposable sandbox per loop
-    ├── artifacts/              # active artifacts for the current loop
-    │   └── evidence/bolt_XX/attempt_NN/   # raw gate/plugin logs per attempt
-    └── history/loop_XX/        # immutable archives of completed loops
-```
-
-## The state machine
-
-| Stage | Executor | Generated output | How it advances |
-| :--- | :--- | :--- | :--- |
-| `SEED` | Human | `00_seed.md` | `seed` |
-| `SCAN` | worker `scanner` | `01_sinais.md` | `advance` |
-| `CHOOSE_SCOPE` | Human | recorded scope choice | `choose --option X` |
-| `PROTOTYPE` | worker `prototyper` | `prototypes/loop_XX/` + `02_prototype_log.md` | `advance` |
-| `PROTO_CHECK` | Human | refine/pivot/lock decision | `proto --action …` |
-| `SPEC` | worker `specifier` | `03_intent.md` + `04_spec.md` | `advance` |
-| `SPEC_APPROVAL` | Human | frozen spec (SHA-256) | `approve-spec` |
-| `BUILD` | worker `builder` | production code + `bolts/bolt_XX.md` | `advance` |
-| `GATE` | local machine | `05_evidence.md` + raw logs | `gate` |
-| `REVIEW` | worker `reviewer` | `06_review.md` | `advance` |
-| `BOLT_CHECK` | Human | next/steer/finish decision | `next-bolt` · `steer` · `finish-build` |
-| `PUBLISH` | worker `publisher` | `07_release.md` | `advance` |
-| `DEPLOY_CONFIRM` | Human | confirmed deploy | `confirm-deploy` |
-| `MEASURE` | worker `analyst` | `08_medicoes.md` + `09_next_loop.md` | `advance` |
-| `CLOSE_LOOP` | Human | archived loop | `close-loop [--next]` |
-
-At any `WAIT_HUMAN` stage you may instead run `rework --feedback "…"` (valid in
-`CHOOSE_SCOPE`, `SPEC_APPROVAL`, `DEPLOY_CONFIRM`, `CLOSE_LOOP`) to send the work
-back to its worker with your feedback. The feedback reaches the worker verbatim
-and is cleared once consumed.
-
-## Driving it
+| Role | Who | Can do |
+| :--- | :--- | :--- |
+| **Orchestrator** | the main agent session | drive the machine, ask you questions, dispatch workers — never write code |
+| **Worker** | isolated sub-sessions, one at a time | exactly one job (scan, prototype, specify, build, review, publish, measure) with exactly the inputs its role allows |
+| **Human** | you | every decision, recorded with your name |
 
 The orchestrator loop is one command:
 
@@ -100,86 +43,32 @@ The orchestrator loop is one command:
 python .loops/loops.py next --json
 ```
 
-The JSON tells the orchestrator (human or agent) exactly what to do:
-`DISPATCH_WORKER` (with the worker profile and verbatim prompt), `RUN_LOCAL`
-(the exact command), `WAIT_HUMAN` (a structured question with 1–4 options, exactly
-one recommended, each with the exact CLI command to run), `CIRCUIT_BREAKER`, or
-`DONE`. Plain `next` prints the human-readable form.
+The JSON says what happens next: `DISPATCH_WORKER` (with the worker's verbatim prompt), `RUN_LOCAL` (the exact gate command), or `WAIT_HUMAN` — a structured question with one recommended option and the exact CLI command each choice maps to. On Devin CLI/Desktop these become real `ask_user_question` prompts; on any other platform they are plain text a human or agent can follow.
 
-## Human approvals
+## Quick start
 
-Every human decision command requires a real person's name, recorded in the
-artifact sign-off block and the audit log:
+```bash
+# clone the harness anywhere, then install it into your project
+python install.py /path/to/your-project
+
+cd /path/to/your-project
+# fill in .loops/config.json — your lint/test/build commands — then:
+python .loops/loops.py next
+```
+
+Re-running the installer is safe: it refreshes the tooling, keeps your config, artifacts and history, and updates its managed block inside your `AGENTS.md` in place.
+
+You will be asked for a name the first time a decision is recorded — approvals look like:
 
 ```bash
 python .loops/loops.py approve-spec --approved-by "Ana Silva"
+# or once per shell:
+export LOOPS_APPROVER="Ana Silva"
 ```
 
-or once per shell: `export LOOPS_APPROVER="Ana Silva"`. Empty names and
-AI-looking names (devin, claude, gpt, bot, assistant, …) are rejected with exit 5.
-Optionally pin an allowlist in `config.json`: `"approvers": ["Ana Silva"]`.
+## Configuring your project
 
-This checks the *form* of approval, not its truth — it exists so no machine ever
-records a human decision the human did not visibly make.
-
-## Exit codes
-
-| Code | Meaning |
-| :--- | :--- |
-| 0 | success |
-| 1 | validation failure (wrong stage, invalid artifact, lint, gate/review failure) |
-| 2 | spec tamper — `04_spec.md` digest mismatch, gate never ran |
-| 3 | worker-mode refusal — `LOOPS_MODE=worker` may only run `status`/`doctor` |
-| 4 | did-not-run — gates unconfigured or git missing; no retry consumed |
-| 5 | approver rejected — nothing was written |
-
-## Rules and their mechanisms
-
-| Rule | Mechanism |
-| :--- | :--- |
-| Human approval recorded | `--approved-by` validation, AI names rejected (exit 5) |
-| Spec frozen after approval | normalized SHA-256 digest checked before every gate (exit 2) |
-| Workers can't drive the machine | `LOOPS_MODE=worker` guard (exit 3) + Devin tool/hook restrictions |
-| Gates actually configured | blank commands exit 4 without consuming retries |
-| Gates don't hang | per-gate `timeout_sec` (default 1800s), TIMEOUT is a failure |
-| Evidence is real | full raw logs per attempt in `evidence/bolt_XX/attempt_NN/`, linked from `05_evidence.md` |
-| Bolt file scope | git diff vs `bolt_base` at gate time; out-of-scope files fail |
-| Fresh work per attempt | artifact baseline hashes on stage entry; unchanged output blocks `advance` |
-| Objective acceptance criteria | spec lint blocks subjective words and invalid methods/bolt targets |
-| Honest metrics | undated or unsourced numbers block MEASURE; `NOT MEASURED` is always valid |
-| Seeds have substance | required fields checked before SCAN |
-| Scans end in a recommendation | scan lint requires 2+ real options and a valid recommended option |
-| Prose quality | style guide appended to worker prompts; trope warnings (never blocking) |
-| History is immutable | hash-chained `audit.log`; `doctor` verifies the chain |
-| No silent skipping | `doctor` distinguishes PASS/FAIL/WARN/NOT_RUN for every check |
-
-Run `python .loops/loops.py doctor` any time for a health report.
-
-## Command reference
-
-| Command | Stage | What it does |
-| :--- | :--- | :--- |
-| `init` | any | create missing workspace files; never overwrites (run by the installer) |
-| `status` | any | print loop/bolt/stage/retries summary — the only command workers may run |
-| `next [--json]` | any | print the next directive; `--json` is the machine-readable form |
-| `advance` | worker stages | validate outputs and move forward; refuses stale or template artifacts |
-| `gate` | `GATE` | hash check → scope check → gates → plugins → evidence report |
-| `seed` | `SEED` | validate the seed's required fields, record approver, enter SCAN |
-| `choose --option X` | `CHOOSE_SCOPE` | record the scope decision, enter PROTOTYPE |
-| `proto --action refine\|pivot\|lock` | `PROTO_CHECK` | iterate, archive-and-restart, or freeze the prototype |
-| `approve-spec` | `SPEC_APPROVAL` | freeze the spec digest, set bolt_base, enter BUILD |
-| `next-bolt` | `BOLT_CHECK` | accept the bolt, advance to the next one |
-| `steer --feedback …` | `BOLT_CHECK` / breaker | send the same bolt back with feedback |
-| `finish-build` | `BOLT_CHECK` | close production engineering, enter PUBLISH |
-| `confirm-deploy [--tag T] [--url U]` | `DEPLOY_CONFIRM` | record the deploy, enter MEASURE |
-| `reset-breaker` | breaker tripped | clear retries and return to BUILD |
-| `close-loop [--next] [--candidate C]` | `CLOSE_LOOP` | archive into `history/loop_XX/`; optionally start the next loop |
-| `rework --feedback …` | human checkpoints | send work back to its worker stage with feedback |
-| `doctor` | any | health report: python, state, config, gates, git, templates, audit chain |
-
-All human decision commands take `--approved-by "Name"` (or `LOOPS_APPROVER`).
-
-## config.json
+`.loops/config.json` is the one file you edit by hand:
 
 ```json
 {
@@ -187,45 +76,111 @@ All human decision commands take `--approved-by "Name"` (or `LOOPS_APPROVER`).
   "max_retries": 2,
   "gate_timeout_sec": 1800,
   "scope_check": true,
-  "approvers": [],
+  "approvers": ["Ana Silva"],
   "gates": [
-    {"name": "Lint",  "cmd": ""},
+    {"name": "Lint",  "cmd": "ruff check ."},
     {"name": "Tests", "cmd": "{python} -m unittest discover -s tests"},
-    {"name": "Build", "cmd": ""}
+    {"name": "Build", "cmd": "make build", "timeout_sec": 600}
   ],
   "plugins": [
     {"name": "web_visual", "enabled": false,
-     "cmd": "{python} .loops/plugins/web_visual.py --url http://localhost:3000"}
-  ],
-  "worker_constraints": ["Never modify .loops/artifacts/04_spec.md after human approval."]
+     "cmd": "{python} .loops/plugins/web_visual.py --base-url http://localhost:3000"}
+  ]
 }
 ```
 
-- `{python}` in commands expands to the running interpreter (portable across OSs).
-- Blank gate commands mean *not configured*: `gate` exits 4. Fill them in.
-- Per-gate/plugin `timeout_sec` overrides `gate_timeout_sec`.
-- `scope_check` requires a git repo; disable only if your project is not in git.
+- `{python}` expands to the running interpreter — gate commands stay portable across Linux, macOS and Windows.
+- **Blank commands mean "not configured"** and `gate` exits 4 — the machine never treats a missing check as a passed one.
+- `scope_check` diffs each bolt against `bolt_base` (the commit where the bolt started) and needs a git repo; the approvers allowlist is optional but recommended on multi-user projects.
+- The optional `web_visual` plugin needs Playwright (`pip install playwright && playwright install chromium`) and screenshots your pages across viewports and color schemes, failing on horizontal overflow, console errors, and HTTP errors.
+
+## A bolt, end to end
+
+```
+BUILD      worker implements bolt 01 inside its declared file scope
+   │
+GATE       spec digest verified → scope diff clean → your lint/test/build run
+   │       (timeouts enforced, full logs saved per attempt)
+   │
+REVIEW     a fresh worker audits only the git diff against the spec,
+   │       blind — no build logs, no commit messages, nothing to anchor on
+   │
+BOLT_CHECK you decide: next-bolt, steer with feedback, or finish-build
+```
+
+Don't like what a worker produced? At any checkpoint:
+
+```bash
+python .loops/loops.py rework --feedback "the scan misses the CLI-only constraint" --approved-by "Ana"
+```
+
+The work goes back to its worker with your feedback verbatim — no manual edits, no context smuggling.
+
+## Rules have mechanisms
+
+This is the point of the project. A non-exhaustive list:
+
+| Rule | Mechanism |
+| :--- | :--- |
+| Spec frozen after approval | SHA-256 digest checked before every gate (exit 2) |
+| Human approval recorded | `--approved-by` validated, AI-looking names rejected (exit 5) |
+| Workers can't drive the machine | `LOOPS_MODE=worker` guard (exit 3) |
+| Gates actually configured | blank commands exit 4 — never silently "pass" |
+| Gates don't hang | per-gate timeouts; `TIMEOUT` is a failure |
+| Evidence is real | full raw logs in `evidence/bolt_XX/attempt_NN/`, linked from the report |
+| Bolt file scope | git diff vs the bolt's start commit |
+| Fresh work per attempt | baseline hashes; unchanged output blocks `advance` |
+| Objective acceptance criteria | lint blocks subjective words ("fast", "clean", "robust"…) in spec ACs |
+| Honest metrics | undated/unsourced numbers block; `NOT MEASURED` is always valid |
+| No AI slop in artifacts | a style guide plus trope warnings on `advance` |
+| History is immutable | hash-chained `audit.log`; `doctor` verifies the chain |
+
+Run `python .loops/loops.py doctor` for a health report on any workspace.
+
+## Exit codes
+
+| Code | Meaning |
+| :--- | :--- |
+| 0 | success |
+| 1 | validation failure |
+| 2 | spec tamper — digest mismatch, gate never ran |
+| 3 | worker-mode refusal |
+| 4 | did-not-run — gates unconfigured or git missing; no retry consumed |
+| 5 | approver rejected — nothing was written |
 
 ## Devin CLI/Desktop integration
 
-With `--platform devin` (the default) the installer adds:
+Installed with `--platform devin` (the default), you also get:
 
-- **`.devin/skills/loops/SKILL.md`** — the orchestrator skill (`/loops`): drives
-  `next --json`, asks the structured questions with `ask_user_question`, dispatches
-  workers in the foreground one at a time.
-- **`.devin/agents/loops-*.md`** — seven worker profiles with per-role tool
-  restrictions (e.g. the reviewer cannot edit, the publisher cannot deploy).
-- **`.devin/hooks.v1.json`** + **`.loops/hooks/devin_guard.py`** — experimental
-  defense-in-depth: blocks human-decision commands unless the user was asked this
-  turn, and blocks direct writes to `state.json`, `audit.log`, `history/`, and the
-  frozen spec. The CLI's own validation remains the primary enforcement.
-- `.gitignore` gains `.loops/.approvals/`.
+- **`/loops`** — an orchestrator skill that drives the loop and turns `WAIT_HUMAN` into real question prompts.
+- **Seven worker profiles** (`loops-scanner` … `loops-analyst`) with per-role tool restrictions — the reviewer can't edit, the publisher can't deploy.
+- **An experimental hook guard** (`.loops/hooks/devin_guard.py`) that blocks human-decision commands unless you were actually asked this turn, and protects `state.json`, `audit.log`, `history/`, and the frozen spec from direct writes. Defense in depth: the CLI's own validation is the real enforcement.
+
+## Command reference
+
+| Command | What it does |
+| :--- | :--- |
+| `init` | create missing workspace files; never overwrites |
+| `status` | loop/bolt/stage summary — the only command workers may run |
+| `next [--json]` | print the next directive |
+| `advance` | validate outputs and move forward |
+| `gate` | hash check → scope check → gates → plugins → evidence |
+| `seed` | validate the seed, enter SCAN |
+| `choose --option X` | record the scope decision |
+| `proto --action refine\|pivot\|lock` | iterate, archive-and-restart, or freeze the prototype |
+| `approve-spec` | freeze the spec, start BUILD |
+| `next-bolt` / `steer` / `finish-build` | bolt checkpoint decisions |
+| `confirm-deploy [--tag T] [--url U]` | record the deploy |
+| `reset-breaker` | clear the circuit breaker |
+| `close-loop [--next] [--candidate C]` | archive the loop; optionally start the next |
+| `rework --feedback …` | send work back to its worker |
+| `doctor` | workspace health report |
 
 ## Development
 
 ```bash
-python -m unittest discover -s tests -v   # the full suite
+python -m unittest discover -s tests -v    # 134 tests
+python scripts/mutation_check.py           # 8 mutations, all must die
 ```
 
-Standard library only in `core/`, `install.py` and `core/hooks/`. The optional
-web plugin needs Playwright (`pip install playwright && playwright install chromium`).
+The suite covers the full multi-loop flow, one guard test per safeguard, pure-function units, installer behavior, the hook guard, and the web plugin (against a fake Playwright). The mutation checker confirms the tests genuinely catch inverted hash checks, disabled guards, removed scope enforcement, and friends. CI runs the matrix ubuntu/macos/windows × Python 3.10/3.12/3.14.
