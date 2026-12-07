@@ -211,6 +211,7 @@ Installed with `--platform devin` (the default), you also get:
 | `choose --option X` | record the scope decision |
 | `proto --action refine\|pivot\|lock` | iterate, archive-and-restart, or freeze the prototype |
 | `approve-spec` | freeze the spec, start BUILD |
+| `amend-spec --reason R` | amend the frozen spec mid-build, re-freeze, audit the why |
 | `next-bolt` / `steer` / `finish-build` | bolt checkpoint decisions |
 | `confirm-deploy [--tag T] [--url U]` | record the deploy |
 | `reset-breaker` | clear the circuit breaker |

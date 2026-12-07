@@ -1061,19 +1061,33 @@ def set_field(text, section, label, value):
 # --------------------------------------------------------------------------- #
 
 def _mask_spec_text(text):
+    """Blank the lines the CLI itself writes, so the digest covers the contract.
+
+    The digest lines are written after the digest is computed; the amendment
+    trail is written *before* it (an amendment must be recorded inside the
+    contract it produced) and grows on every amendment. Masking both keeps
+    the digest a fingerprint of the contract's content rather than of the
+    bookkeeping around it.
+    """
     return re.sub(
-        r"^(- \*\*(?:Frozen SHA-256|Spec SHA-256 Digest):\*\*).*$",
+        r"^(- \*\*(?:Frozen SHA-256|Spec SHA-256 Digest|Amendments|Last Amendment):\*\*).*$",
         r"\1 <MASKED>",
         text,
         flags=re.MULTILINE,
     )
 
 
+def spec_digest_text(text):
+    """The digest of spec *text*, identical to what spec_digest would return
+    once that text is on disk. Lets a command check a candidate contract
+    before committing it to a file."""
+    return hashlib.sha256(_mask_spec_text(text).encode("utf-8")).hexdigest()
+
+
 def spec_digest(path):
     with open(path, "r", encoding="utf-8") as fh:
         text = fh.read()
-    masked = _mask_spec_text(text)
-    return hashlib.sha256(masked.encode("utf-8")).hexdigest()
+    return spec_digest_text(text)
 
 
 def write_spec_digests(path, digest):
@@ -2641,10 +2655,33 @@ def compute_question(ws, state, cfg):
                  _cmd_str("finish-build --approved-by {approver}")),
             _opt("Steer with feedback", False, "Send the same bolt back with steering notes.",
                  _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
+            _opt("Amend the spec", False,
+                 "Correct the frozen contract (an interface change, a missing helper file) "
+                 "before the next bolt commits to it. Re-freezes the spec; the amendment "
+                 "record is stamped into it and audited.",
+                 _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
         ]
         opts.sort(key=lambda o: not o["recommended"])
         q = {"text": f"Bolt {state['bolt']:02d} passed gate and review. What next?",
              "options": opts,
+             "notes_flag": "--feedback"}
+        return q, artifacts
+
+    if stage == "BUILD":
+        # BUILD is a worker stage, not a checkpoint: the amend option is
+        # offered on the *dispatched* build's own step instead (see
+        # build_next_json), where a stale contract surfaces as a deadlocked
+        # bolt. It is never the recommended option.
+        art("04_spec.md")
+        q = {"text": f"Bolt {state['bolt']:02d} is in BUILD. If the frozen contract itself "
+                     "is wrong, amend it before the bolt continues.",
+             "options": [
+                 _opt("Amend the spec", False,
+                      "Only when the bolt proved the contract wrong (a missing helper file, "
+                      "an interface that cannot work). Edit 04_spec.md first; this re-freezes "
+                      "it, audits the reason, and sends the bolt back to BUILD.",
+                      _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
+             ],
              "notes_flag": "--feedback"}
         return q, artifacts
 
@@ -2748,6 +2785,14 @@ def build_next_json(ws, state, cfg, text_msg):
         out["role"] = role
         out["subagent_profile"] = f"loops-{role}"
         out["prompt"] = dispatch_prompt(stage, state, cfg, ws)
+        if stage == "BUILD":
+            # The escape hatch, offered where a real build discovers it needs
+            # one. Never recommended — the recommended action at BUILD is to
+            # dispatch the builder — but present so a bolt whose contract is
+            # provably wrong does not deadlock the orchestrator.
+            q, artifacts = compute_question(ws, state, cfg)
+            out["artifacts"] = artifacts
+            out["question"] = q
         return out
 
     out["directive"] = "UNKNOWN"
@@ -3144,6 +3189,138 @@ def cmd_approve_spec(ws, args):
     audit(ws, "TRANSITION", event="approve-spec", to="BUILD", bolt=1, approved_by=approver)
     print(f"SPEC_APPROVAL -> BUILD (spec_hash={digest[:12]}...)")
     emit_chained(ws, state, cfg, f"SPEC_APPROVAL -> BUILD (spec_hash={digest[:12]}...)")
+
+
+# Stages where the frozen spec may be amended. BUILD and BOLT_CHECK are both
+# "a bolt is under way and its contract is still being discovered"; everything
+# else either has no frozen spec (SEED … SPEC_APPROVAL) or is past the point
+# where a contract change could be honored (GATE runs against a contract that
+# was just amended — re-run the bolt — and REVIEW/after is downstream).
+AMEND_SPEC_STAGES = {"BUILD", "BOLT_CHECK"}
+
+
+def cmd_amend_spec(ws, args):
+    """Controlled mid-build amendment of the frozen spec.
+
+    The spec is frozen by SHA-256 for a reason: a contract that can be edited
+    silently is not a contract. This is the one deliberate escape hatch, so it
+    is also the most tightly validated path in the CLI — every check runs
+    before a single byte is written, and the freeze it produces is the same
+    freeze `approve-spec` produces (the gate still refuses any edit that did
+    not come through here).
+    """
+    # 1. A worker never touches the contract.
+    check_worker_guard()
+    state = load_state(ws)
+    # 2. State the orchestrator has not observed is not a basis for a contract.
+    require_fresh_poll(ws, state)
+    # 3. Only while a bolt is under way (BUILD) or right after one was accepted
+    #    (BOLT_CHECK, where the amendment binds the *next* bolt).
+    require_stage(state, AMEND_SPEC_STAGES, "amend-spec")
+    cfg = load_config(ws)
+    # 4. A human decision, recorded under a human name (exit 5 otherwise).
+    approver = require_approver(ws, args, cfg)
+    # 5. The why is the point: an unexplained amendment is scope creep.
+    reason = (getattr(args, "reason", "") or "").strip()
+    if not reason:
+        die("amend-spec: --reason is required (state why the frozen contract must change)", EXIT_FAIL)
+
+    loop = state["loop"]
+    bolt = state["bolt"]
+    stage = state["stage"]
+    spec_path = ws.artifact("04_spec.md")
+    # 6. There must be a frozen contract to amend; otherwise `approve-spec`
+    #    (or `advance`) is the right command, not this one.
+    if not spec_path.exists():
+        die("amend-spec: 04_spec.md not found — there is no frozen spec to amend. "
+            "Run 'approve-spec' first.", EXIT_FAIL)
+    old_hash = state.get("spec_hash", "")
+    if not old_hash:
+        die("amend-spec: no frozen spec_hash in state.json — the spec is not frozen yet, "
+            "so there is nothing to amend. Run 'approve-spec' instead.", EXIT_FAIL)
+
+    with open(spec_path, "r", encoding="utf-8") as fh:
+        spec = fh.read()
+    # 7. The amendment is a contract too: it must pass the same lint the
+    #    specifier's version had to pass (objective ACs, a usable bolt plan).
+    #    This runs on the CURRENT text — the human's edit is what gets frozen.
+    spec_errors = lint_spec(spec)
+    if spec_errors:
+        die(
+            "amend-spec: the amended 04_spec.md does not pass spec lint; nothing was "
+            "written and the frozen hash is unchanged:\n  " + "\n  ".join(spec_errors),
+            EXIT_FAIL,
+        )
+
+    ts = now_iso()
+    # Compute the digest of the amended contract BEFORE stamping the record,
+    # so a no-op (a reason with no contract change) can be refused without
+    # having written anything at all. The stamp is masked, so the digest is
+    # identical before and after it.
+    pre_stamp_digest = spec_digest_text(spec)
+    if pre_stamp_digest == old_hash:
+        # Nothing but the masked trail would change: the contract is
+        # byte-identical to the frozen one. Say so instead of pretending.
+        audit(ws, "SPEC_AMEND_NOOP", loop=loop, bolt=bolt, approved_by=approver,
+              reason=reason, old_hash=old_hash, new_hash=pre_stamp_digest)
+        die("amend-spec: 04_spec.md is unchanged — the digest is identical to the frozen one "
+            f"({old_hash[:12]}...). Edit the contract first, then amend.", EXIT_FAIL)
+    # Stamp the amendment trail BEFORE writing, so the record is part of the
+    # contract the digest covers — next to the approval, never in place of it.
+    spec = _record_amendment(spec, ts, approver, reason)
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        fh.write(spec)
+
+    # Atomic re-freeze: same sequence, same verification as `approve-spec`.
+    digest = spec_digest(spec_path)
+    write_spec_digests(spec_path, digest)
+    verify_digest = spec_digest(spec_path)
+    if verify_digest != digest:
+        die("amend-spec: spec digest verification failed (digest changed after writing).",
+            EXIT_TAMPER)
+
+    state["spec_hash"] = digest
+    # bolt_base is untouched on purpose: it is a fact about which commit the
+    # bolt started from, not a term of the contract.
+    # retries persist on purpose: an amendment is a human correction of the
+    # contract, not a successful attempt — resetting would hand a struggling
+    # bolt a fresh failure budget.
+    # human_feedback.md is cleared: it is the *worker's* channel from the last
+    # human decision, and that instruction has already been delivered (or
+    # abandoned); carrying it into the amended contract smuggles direction in.
+    fb = ws.artifact("human_feedback.md")
+    if fb.exists():
+        fb.unlink()
+    enter_stage(ws, state, "BUILD")
+    save_state(ws, state)
+    audit(ws, "SPEC_AMENDED", loop=loop, bolt=bolt, approved_by=approver, reason=reason,
+          old_hash=old_hash, new_hash=digest, from_stage=stage)
+    audit(ws, "SPEC_HASH", digest=digest)
+    audit(ws, "TRANSITION", event="amend-spec", to="BUILD", bolt=bolt, approved_by=approver)
+    print(f"amend-spec: spec_hash {old_hash[:12]}... -> {digest[:12]}... "
+          f"({stage} -> BUILD; the amended contract must pass GATE and blind REVIEW again)")
+    emit_chained(ws, state, cfg,
+                 f"amend-spec -> BUILD (spec_hash {old_hash[:12]}... -> {digest[:12]}...)")
+
+
+def _record_amendment(spec, ts, approver, reason):
+    """Append one amendment record to 04_spec.md Section 6.
+
+    Keeps a real trail instead of overwriting the approval: Section 6 gains a
+    masked `Amendments` line listing every amendment (oldest first) and a
+    masked `Last Amendment` line naming the current one. `Approved By` and
+    `Frozen At` keep the name and moment the human first froze the contract —
+    the amendment is recorded next to the approval, never in place of it.
+    """
+    spec = set_field(spec, "6", "Decision", "`FROZEN`")
+    prior = read_field(spec, "6", "Amendments")
+    if prior in ("PENDING", "NOT PROVIDED", ""):
+        prior = ""
+    entry = f"{ts} by {approver} — {reason}"
+    history = f"{prior} | {entry}" if prior else entry
+    spec = set_field(spec, "6", "Amendments", f"`{history}`")
+    spec = set_field(spec, "6", "Last Amendment", f"`{entry}`")
+    return spec
 
 
 def cmd_advance(ws, args):
@@ -4272,6 +4449,11 @@ def build_parser():
     s = chain_json(sub.add_parser("approve-spec", help="SPEC_APPROVAL -> BUILD."))
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
+    s = chain_json(sub.add_parser(
+        "amend-spec",
+        help="Amend the frozen spec mid-build (re-freezes it; the bolt must gate and review again)."))
+    s.add_argument("--reason", default="", help="Why the frozen contract must change.")
+    s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("next-bolt", help="BOLT_CHECK -> BUILD (bolt+1)."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("steer", help="Write human_feedback.md -> BUILD."))
@@ -4314,6 +4496,7 @@ COMMANDS = {
     "choose": cmd_choose,
     "proto": cmd_proto,
     "approve-spec": cmd_approve_spec,
+    "amend-spec": cmd_amend_spec,
     "next-bolt": cmd_next_bolt,
     "steer": cmd_steer,
     "finish-build": cmd_finish_build,

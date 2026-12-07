@@ -97,3 +97,5 @@ status            | enum     | yes      | draft | published
 - **Human Notes:** 
 - **Approved By:** `PENDING`
 - **Frozen At:** `PENDING`
+- **Amendments:** `PENDING` <!-- written only by `python .loops/loops.py amend-spec`: one dated, attributed entry per amendment -->
+- **Last Amendment:** `PENDING`

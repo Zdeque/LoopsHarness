@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 HUMAN_COMMANDS = (
-    "seed", "choose", "proto", "approve-spec", "next-bolt", "steer",
+    "seed", "choose", "proto", "approve-spec", "amend-spec", "next-bolt", "steer",
     "finish-build", "confirm-deploy", "reset-breaker", "close-loop", "rework",
     "core",
 )
