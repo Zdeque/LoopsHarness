@@ -281,8 +281,9 @@ class TestGuards(LoopsTestCase):
         self.assertTrue(attempt.exists(), f"attempt_01 missing; found {list(evdir.iterdir()) if evdir.exists() else 'nothing'}")
         logs = list(attempt.iterdir())
         self.assertTrue(logs, "at least one gate log file expected")
-        # evidence links the log path
-        ev = (self.target / ".loops" / "artifacts" / "05_evidence.md").read_text(encoding="utf-8")
+        # A passing gate moved to REVIEW, which seals 05_evidence.md into
+        # .loops/.sealed/ (Session 10 physical blind review): read it there.
+        ev = (self.target / ".loops" / ".sealed" / "05_evidence.md").read_text(encoding="utf-8")
         self.assertIn("Full log:", ev)
 
     # --- failing plugin -------------------------------------------------------------

@@ -72,6 +72,13 @@ DEFAULT_STATE = {
     # so the first `next` is required before anything may mutate state.
     "state_version": 1,
     "last_polled_version": 0,
+    # Physical blind review: files moved into .loops/.sealed/ while the state
+    # machine sits in REVIEW. Each entry is
+    #   {"path": "<repo-relative original>", "sealed": "<repo-relative sealed copy>",
+    #    "sha256": "<digest of the file at seal time>"}
+    # so unsealing restores each file to the exact path it came from and can
+    # prove the bytes survived the round trip.
+    "sealed_files": [],
 }
 
 ARTIFACT_FILES = [
@@ -190,6 +197,10 @@ class Workspace:
     @property
     def bolts_dir(self):
         return self.artifacts_dir / "bolts"
+
+    @property
+    def sealed_dir(self):
+        return self.workspace / ".sealed"
 
     def artifact(self, name):
         return self.artifacts_dir / name
@@ -1574,6 +1585,155 @@ def check_baseline_changed(ws, state, stage):
 
 
 # --------------------------------------------------------------------------- #
+# Physical blind review (sealing)
+#
+# Blind review used to be instruction-only: the reviewer prompt said "Inspect
+# ONLY the diff and 04_spec.md", and nothing on disk stopped the gate evidence
+# or the builder's own bolt report from leaking into the review. On a passing
+# GATE the machine now moves both files into .loops/.sealed/ (blocked in every
+# mode by the devin_guard hook) and records each move in state["sealed_files"],
+# so the reviewer physically cannot read them. Every path that leaves REVIEW
+# restores them byte-for-byte at their original location.
+# --------------------------------------------------------------------------- #
+
+def _rel_to_root(ws, path):
+    """Repo-relative POSIX path for `path` (falls back to an absolute string)."""
+    try:
+        return Path(path).resolve().relative_to(ws.repo_root).as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
+
+def _resolve_rel(ws, rel):
+    """Inverse of _rel_to_root: repo-relative (or absolute) string -> Path."""
+    p = Path(rel)
+    return p if p.is_absolute() else ws.repo_root / p
+
+
+def review_seal_targets(ws, bolt):
+    """The files sealed for blind review, as (original_path, sealed_name)."""
+    return [
+        (ws.artifact("05_evidence.md"), "05_evidence.md"),
+        (ws.bolt_path(bolt), f"bolt_{bolt:02d}.md"),
+    ]
+
+
+def seal_review_inputs(ws, state):
+    """Move the gate evidence and the bolt report into .loops/.sealed/.
+
+    Policy — all-or-nothing: the state machine moves to REVIEW only if every
+    file that exists was sealed. A missing file is simply not sealed (and not
+    recorded), but any move that fails raises OSError *after* rolling back the
+    files already moved, so the caller can fail the gate loudly instead of
+    leaving a half-sealed REVIEW that silently breaks the guarantee.
+
+    Returns the number of files sealed.
+    """
+    pending = [(src, name) for src, name in review_seal_targets(ws, state["bolt"])
+               if src.exists()]
+    if not pending:
+        state["sealed_files"] = []
+        return 0
+    if ws.sealed_dir.exists() and not ws.sealed_dir.is_dir():
+        raise OSError(f"{_rel_to_root(ws, ws.sealed_dir)} exists and is not a directory")
+    ws.sealed_dir.mkdir(parents=True, exist_ok=True)
+    moved = []
+    entries = []
+    try:
+        for src, name in pending:
+            dest = ws.sealed_dir / name
+            digest = hashlib.sha256(src.read_bytes()).hexdigest()
+            shutil.move(str(src), str(dest))
+            moved.append((src, dest))
+            entries.append({
+                "path": _rel_to_root(ws, src),
+                "sealed": _rel_to_root(ws, dest),
+                "sha256": digest,
+            })
+    except OSError:
+        for src, dest in moved:
+            try:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dest), str(src))
+            except OSError:
+                pass
+        state["sealed_files"] = []
+        raise
+    state["sealed_files"] = entries
+    return len(entries)
+
+
+def unseal_review_inputs(ws, state):
+    """Restore every sealed file to its original path and clear the record.
+
+    Total and idempotent: no sealed files is a no-op, and a file already back
+    in place (a previous partial restore) is not moved again. A restore that
+    fails leaves its entry in state["sealed_files"] so a later command retries
+    it, warns on stderr, and never deletes the sealed copy — an unrestored
+    sealed file is the only copy there is.
+
+    Returns (restored_count, remaining_count).
+    """
+    entries = state.get("sealed_files") or []
+    if not entries:
+        if ws.sealed_dir.is_dir():
+            try:
+                next(ws.sealed_dir.iterdir())
+            except StopIteration:
+                try:
+                    ws.sealed_dir.rmdir()
+                except OSError:
+                    pass
+            except OSError:
+                pass
+        return 0, 0
+    restored = 0
+    remaining = []
+    for entry in entries:
+        original = _resolve_rel(ws, entry.get("path", ""))
+        sealed = _resolve_rel(ws, entry.get("sealed", ""))
+        try:
+            if sealed.exists():
+                original.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(sealed), str(original))
+                restored += 1
+            elif not original.exists():
+                # Neither copy is present: nothing to restore and nothing to
+                # delete. Drop the stale entry rather than wedge the machine.
+                warn(f"sealed file vanished before it could be restored: {entry.get('path')}")
+                continue
+            expected = entry.get("sha256", "")
+            if expected and original.exists():
+                actual = hashlib.sha256(original.read_bytes()).hexdigest()
+                if actual != expected:
+                    warn(f"restored {entry.get('path')} but its sha256 changed "
+                         f"(sealed {expected[:12]}, now {actual[:12]})")
+        except OSError as exc:
+            warn(f"could not restore sealed file {entry.get('path')}: {exc}")
+            remaining.append(entry)
+    state["sealed_files"] = remaining
+    if not remaining:
+        try:
+            ws.sealed_dir.rmdir()
+        except OSError:
+            pass  # not empty (unknown files) or already gone: leave it alone
+    return restored, len(remaining)
+
+
+def unseal_on_exit(ws, state):
+    """Unseal before a transition that leaves REVIEW. Never raises.
+
+    A restore problem must not block the human's decision (a review that came
+    back BLOCKED has to reach BUILD); it is reported on stderr and the entry
+    stays recorded for the next command to retry.
+    """
+    try:
+        unseal_review_inputs(ws, state)
+    except Exception as exc:  # defensive: an exit path must never traceback here
+        warn(f"could not unseal review files: {exc}")
+
+
+# --------------------------------------------------------------------------- #
 # Approvals (B8)
 # --------------------------------------------------------------------------- #
 
@@ -1812,6 +1972,13 @@ def dispatch_prompt(stage, state, cfg, ws):
             "Required outputs: .loops/artifacts/06_review.md",
             "Worker laws: do not read build logs or commit messages; audit the diff strictly against 04_spec.md.",
             "Line 1 of 06_review.md MUST be 'STATUS: APPROVED' or 'STATUS: BLOCKED'.",
+            # Blind review is physical, not just an instruction: 05_evidence.md
+            # and bolts/bolt_XX.md live in .loops/.sealed/ for the duration of
+            # this stage. Say so, so a reviewer that goes looking does not
+            # report a missing-file anomaly.
+            "Note: 05_evidence.md and bolts/bolt_XX.md are sealed in .loops/.sealed/ "
+            "for the duration of this review (they are restored automatically "
+            "afterwards); their absence from artifacts/ is expected, not an anomaly.",
         ]
     elif stage == "PUBLISH":
         parts += [
@@ -2083,6 +2250,39 @@ def cmd_doctor(ws, args):
     except Exception as exc:
         line("FAIL", "core", f"could not be checked: {exc}")
         fails.append("core")
+
+    # 12. blind-review sealing (Session 10)
+    # Sealed files are a legitimate state, never a failure: during REVIEW the
+    # gate evidence and the bolt report are *supposed* to be hidden. What is
+    # wrong is a record that outlived its review (files still hidden outside
+    # REVIEW) or a sealed copy that went missing — both are reported, neither
+    # is fatal to the check itself.
+    if state is not None:
+        sealed = state.get("sealed_files") or []
+        in_review = state.get("stage") == "REVIEW"
+        if not sealed and not ws.sealed_dir.is_dir():
+            line("PASS", "seal", "no files sealed")
+        elif in_review:
+            missing = [
+                e.get("path") for e in sealed
+                if not _resolve_rel(ws, e.get("sealed", "")).exists()
+            ]
+            if missing:
+                line("WARN", "seal", f"sealed copy missing for: {', '.join(missing)}")
+                warns.append("seal")
+            else:
+                line(
+                    "PASS", "seal",
+                    f"{len(sealed)} file(s) sealed for blind review "
+                    "(restored when REVIEW ends)",
+                )
+        else:
+            line(
+                "WARN", "seal",
+                f"{len(sealed)} file(s) still sealed in stage {state.get('stage')} — "
+                "the next command that leaves the review restores them",
+            )
+            warns.append("seal")
 
     if fails:
         sys.exit(EXIT_FAIL)
@@ -3042,6 +3242,10 @@ def cmd_advance(ws, args):
         with open(review_path, "r", encoding="utf-8") as fh:
             first = fh.readline().strip()
         if first.startswith("STATUS: APPROVED"):
+            # Leaving REVIEW restores the files sealed for blind review, at
+            # their original paths and byte-identical, before anything else
+            # touches them (BOLT_CHECK offers 05_evidence.md back to the human).
+            unseal_on_exit(ws, state)
             state["retries"] = 0
             le = ws.artifact("last_error.txt")
             if le.exists():
@@ -3053,6 +3257,7 @@ def cmd_advance(ws, args):
             print("REVIEW -> BOLT_CHECK (APPROVED)")
             emit_chained(ws, state, cfg, "REVIEW -> BOLT_CHECK (APPROVED)")
         elif first.startswith("STATUS: BLOCKED"):
+            unseal_on_exit(ws, state)
             with open(review_path, "r", encoding="utf-8") as fh:
                 review_text = fh.read()
             with open(ws.artifact("last_error.txt"), "w", encoding="utf-8") as fh:
@@ -3501,6 +3706,22 @@ def cmd_gate(ws, args):
 
     if failed is None:
         # PASS
+        # Blind review is physical: the gate evidence and the builder's bolt
+        # report go into .loops/.sealed/ before the reviewer is ever dispatched.
+        # All-or-nothing — a half-sealed REVIEW would silently break the
+        # guarantee, so a failed move leaves the state machine in GATE (where a
+        # re-run of `gate` retries cleanly) and fails loudly.
+        try:
+            sealed = seal_review_inputs(ws, state)
+        except OSError as exc:
+            audit(ws, "SEAL_FAIL", reason=str(exc))
+            die(
+                "gate: the gate passed but the review inputs could not be sealed "
+                f"({exc}). Review stays blind only if they are hidden, so the "
+                "state was left in GATE. Fix the permissions on "
+                f"{_rel_to_root(ws, ws.sealed_dir)} and re-run gate.",
+                EXIT_FAIL,
+            )
         le = ws.artifact("last_error.txt")
         if le.exists():
             le.unlink()
@@ -3509,9 +3730,10 @@ def cmd_gate(ws, args):
         state["stage"] = "REVIEW"
         state["awaiting_human"] = False
         save_state(ws, state)
+        audit(ws, "SEAL", files=",".join(e["path"] for e in state["sealed_files"]))
         audit(ws, "TRANSITION", event="gate-pass", to="REVIEW")
-        print("GATE -> REVIEW (PASS)")
-        emit_chained(ws, state, cfg, "GATE -> REVIEW (PASS)")
+        print(f"GATE -> REVIEW (PASS) [{sealed} file(s) sealed for blind review]")
+        emit_chained(ws, state, cfg, f"GATE -> REVIEW (PASS) [{sealed} file(s) sealed for blind review]")
         return
 
     # FAIL
@@ -3708,6 +3930,10 @@ def cmd_next_bolt(ws, args):
     require_stage(state, {"BOLT_CHECK"}, "next-bolt")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
+    # Defensive: REVIEW always unseals before BOLT_CHECK, but a workspace
+    # written by an interrupted command must never carry sealed files into the
+    # next bolt (the bolt report below has to exist at its real path).
+    unseal_on_exit(ws, state)
     bolt = state["bolt"]
     bp = ws.bolt_path(bolt)
     if bp.exists():
@@ -3752,6 +3978,9 @@ def cmd_steer(ws, args):
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
     feedback = args.feedback or ""
+    # A steer can be issued from a breaker-tripped REVIEW: restore first so the
+    # bolt report is written to its real path, not left in .loops/.sealed/.
+    unseal_on_exit(ws, state)
     with open(ws.artifact("human_feedback.md"), "w", encoding="utf-8") as fh:
         fh.write(feedback + "\n")
     bolt = state["bolt"]
@@ -3811,6 +4040,7 @@ def cmd_reset_breaker(ws, args):
         die("reset-breaker: circuit breaker is not tripped.", EXIT_FAIL)
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
+    unseal_on_exit(ws, state)
     state["circuit_broken"] = False
     state["retries"] = 0
     enter_stage(ws, state, "BUILD")
@@ -3843,6 +4073,9 @@ def cmd_rework(ws, args):
         die("rework: --feedback is required and must not be empty. "
             "Say what is wrong so the worker knows what to fix.", EXIT_FAIL)
     target, outputs = REWORK_ROUTES[stage]
+    # No rework route leaves REVIEW today, but the restore is unconditional and
+    # idempotent: any future route that does must not strand sealed files.
+    unseal_on_exit(ws, state)
     with open(ws.artifact("human_feedback.md"), "w", encoding="utf-8") as fh:
         fh.write(feedback + "\n")
     enter_stage(ws, state, target)
@@ -3900,6 +4133,17 @@ def cmd_close_loop(ws, args):
     hist = ws.history_loop_dir(loop)
     if hist.exists():
         die(f"close-loop: {hist.relative_to(ws.repo_root)} already exists.", EXIT_FAIL)
+    # A loop should never close while in REVIEW, but if it does, restore the
+    # sealed files first: the archive below moves artifacts/ and would leave
+    # anything still in .loops/.sealed/ orphaned outside history.
+    unseal_on_exit(ws, state)
+    if state.get("sealed_files"):
+        die(
+            "close-loop: some review files could not be restored from "
+            f"{_rel_to_root(ws, ws.sealed_dir)}; refusing to archive while they "
+            "are still sealed (see the warning above).",
+            EXIT_FAIL,
+        )
     hist.mkdir(parents=True, exist_ok=True)
 
     # 2. Fill in Section 4 and Closure Status of 09

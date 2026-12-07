@@ -221,6 +221,9 @@ def copy_platform_files(target, platform):
         merge_hooks_json(target)
         # gitignore for approval records
         ensure_gitignore_entry(target, ".loops/.approvals/")
+        # gitignore for the blind-review seal: during REVIEW the gate evidence
+        # and the bolt report live in .loops/.sealed/ (see loops.py).
+        ensure_gitignore_entry(target, ".loops/.sealed/")
 
 
 def run_init(target):

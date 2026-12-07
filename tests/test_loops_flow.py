@@ -5,6 +5,7 @@ Uses only Python standard-library modules; subprocesses drive the installed harn
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1090,7 +1092,9 @@ class TestChainedDirectives(LoopsTestCase):
         """gate (pass), next-bolt and steer all chain the next directive."""
         self.goto_build()
         head, payload = self.assert_chained(self.must("gate", "--json"), "gate", "DISPATCH_WORKER")
-        self.assertEqual(head, "GATE -> REVIEW (PASS)")
+        # Session 10: the confirmation names how many files were sealed for
+        # blind review (05_evidence.md + bolts/bolt_01.md).
+        self.assertEqual(head, "GATE -> REVIEW (PASS) [2 file(s) sealed for blind review]")
         self.assertEqual(payload["role"], "reviewer")
         self.fill_review("APPROVED")
         self.assert_chained(self.must("advance", "--json"), "advance")
@@ -1789,6 +1793,456 @@ class TestStateVersioningUnit(unittest.TestCase):
         state = loops_core.load_state(self.ws)
         self.assertEqual((state["state_version"], state["last_polled_version"]), (1, 1))
         self.assertEqual(self.on_disk()["state_version"], 1)
+
+
+# --------------------------------------------------------------------------- #
+# Session 10: physical blind review (sealing)
+# --------------------------------------------------------------------------- #
+
+SEALED_DIR = Path(".loops") / ".sealed"
+EVIDENCE = Path(".loops") / "artifacts" / "05_evidence.md"
+BOLT_01 = Path(".loops") / "artifacts" / "bolts" / "bolt_01.md"
+
+
+def sha256_of(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class SealingCase(LoopsTestCase):
+    """Shared helpers: drive to a passing GATE and inspect the seal."""
+
+    def goto_review(self):
+        """Drive to GATE, run the passing gate, return (state, hashes).
+
+        The hashes are taken *after* the gate: a passing gate rewrites
+        05_evidence.md, and the seal records the bytes it actually moved.
+        """
+        self.goto_build()
+        self.must_mutate("gate")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "REVIEW", "a passing gate must enter REVIEW")
+        sealed_dir = self.target / SEALED_DIR
+        before = {
+            "05_evidence.md": sha256_of(sealed_dir / "05_evidence.md"),
+            "bolt_01.md": sha256_of(sealed_dir / "bolt_01.md"),
+        }
+        return state, before
+
+    def assert_sealed(self, state):
+        """Both files are absent from artifacts/ and present in .sealed/."""
+        self.assertFalse((self.target / EVIDENCE).exists(),
+                         "05_evidence.md must be absent during REVIEW")
+        self.assertFalse((self.target / BOLT_01).exists(),
+                         "bolts/bolt_01.md must be absent during REVIEW")
+        self.assertTrue((self.target / SEALED_DIR / "05_evidence.md").exists())
+        self.assertTrue((self.target / SEALED_DIR / "bolt_01.md").exists())
+        self.assertEqual(
+            sorted(e["path"] for e in state["sealed_files"]),
+            sorted([BOLT_01.as_posix(), EVIDENCE.as_posix()]),
+        )
+        for entry in state["sealed_files"]:
+            self.assertEqual(set(entry), {"path", "sealed", "sha256"},
+                             f"unexpected sealed_files entry shape: {entry}")
+            self.assertEqual(entry["sealed"], (SEALED_DIR / Path(entry["path"]).name).as_posix())
+
+    def assert_unsealed(self, state, before):
+        """Both files are back at their original paths, byte-identical."""
+        self.assertEqual(state["sealed_files"], [], "sealed_files must be cleared")
+        self.assertFalse((self.target / SEALED_DIR).exists(), ".loops/.sealed/ must be removed")
+        for rel, digest in (("05_evidence.md", before["05_evidence.md"]),
+                            ("bolt_01.md", before["bolt_01.md"])):
+            path = self.target / ".loops" / "artifacts" / (
+                "05_evidence.md" if rel == "05_evidence.md" else "bolts/bolt_01.md")
+            self.assertTrue(path.exists(), f"{rel} must be restored at its original path")
+            self.assertEqual(sha256_of(path), digest,
+                             f"{rel} must be restored byte-identical (sha256)")
+
+
+class TestBlindReviewSealing(SealingCase):
+    """Seal on GATE -> REVIEW; unseal on every exit path."""
+
+    def test_default_state_declares_sealed_files(self):
+        self.assertEqual(loops_core.DEFAULT_STATE["sealed_files"], [])
+        # an existing workspace is migrated on load
+        self.assertEqual(load_state(self.target).get("sealed_files"), [])
+
+    def test_gate_pass_seals_evidence_and_bolt_report(self):
+        state, before = self.goto_review()
+        self.assert_sealed(state)
+        # the sealed copies are the exact bytes the artifacts held
+        self.assertEqual(sha256_of(self.target / SEALED_DIR / "05_evidence.md"),
+                         before["05_evidence.md"])
+        self.assertEqual(sha256_of(self.target / SEALED_DIR / "bolt_01.md"),
+                         before["bolt_01.md"])
+        # ...and the record carries those digests, so the round trip is provable
+        self.assertEqual(
+            {Path(e["path"]).name: e["sha256"] for e in state["sealed_files"]},
+            {"05_evidence.md": before["05_evidence.md"], "bolt_01.md": before["bolt_01.md"]},
+        )
+
+    def test_reviewer_prompt_names_the_seal(self):
+        self.goto_review()
+        payload = json.loads(self.must("next", "--json").stdout)
+        self.assertEqual(payload["directive"], "DISPATCH_WORKER")
+        self.assertEqual(payload["role"], "reviewer")
+        prompt = payload["prompt"]
+        self.assertIn("sealed in .loops/.sealed/", prompt)
+        self.assertIn("05_evidence.md", prompt)
+        # the seal widens nothing: the allowed-input line is unchanged
+        self.assertIn("Inspect ONLY:", prompt)
+        self.assertNotIn(".loops/.sealed", prompt.split("Note:")[0])
+
+    def test_unseal_on_approved_restores_byte_identical(self):
+        state, before = self.goto_review()
+        self.assert_sealed(state)
+        self.fill_review("APPROVED")
+        self.must_mutate("advance")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "BOLT_CHECK")
+        self.assert_unsealed(state, before)
+
+    def test_unseal_on_blocked_routes_to_build(self):
+        state, before = self.goto_review()
+        self.assert_sealed(state)
+        self.fill_review("BLOCKED")
+        self.must_mutate("advance")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "BUILD", "BLOCKED must route to BUILD")
+        self.assert_unsealed(state, before)
+
+    def test_unseal_when_breaker_trips_from_review(self):
+        cfg_path = self.target / ".loops" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["max_retries"] = 0  # the first failure trips the breaker
+        cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        state, before = self.goto_review()
+        self.assert_sealed(state)
+        self.fill_review("BLOCKED")
+        self.must_mutate("advance")
+        state = load_state(self.target)
+        self.assertTrue(state["circuit_broken"], "max_retries=0 must trip the breaker")
+        self.assertEqual(state["stage"], "BUILD")
+        self.assert_unsealed(state, before)
+        r = self.run_cmd("next")
+        self.assertTrue(r.stdout.startswith("CIRCUIT_BREAKER"), r.stdout)
+
+    def test_unseal_on_steer_from_tripped_review(self):
+        cfg_path = self.target / ".loops" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["max_retries"] = 0
+        cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        state, before = self.goto_review()
+        sealed_bolt = (self.target / SEALED_DIR / "bolt_01.md").read_text(encoding="utf-8")
+        self.fill_review("BLOCKED")
+        self.must_mutate("advance")
+        self.assertTrue(load_state(self.target)["circuit_broken"])
+        self.must_mutate("steer", "--feedback", "try again")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "BUILD")
+        self.assertEqual(state["sealed_files"], [])
+        self.assertFalse((self.target / SEALED_DIR).exists())
+        # steer deliberately rewrites four Section 6 fields of the bolt report,
+        # so byte-identity is not its invariant: the *restored* report is what
+        # it edited. Every other line must be exactly the sealed one.
+        restored = (self.target / BOLT_01).read_text(encoding="utf-8")
+        self.assertIn("`STEER`", restored)
+        self.assertIn("try again", restored)
+        steered_fields = ("- **Decision:**", "- **Human Steering Notes:**",
+                          "- **Approved By:**", "- **Recorded At:**")
+        sealed_rest = [ln for ln in sealed_bolt.splitlines()
+                       if not ln.startswith(steered_fields)]
+        restored_rest = [ln for ln in restored.splitlines()
+                         if not ln.startswith(steered_fields)]
+        self.assertEqual(restored_rest, sealed_rest,
+                         "steer changed a line of the bolt report it does not own")
+        # the evidence, which steer never touches, is byte-identical
+        self.assertEqual(sha256_of(self.target / EVIDENCE), before["05_evidence.md"])
+
+    def test_unseal_on_reset_breaker_from_tripped_review(self):
+        cfg_path = self.target / ".loops" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["max_retries"] = 0
+        cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        state, before = self.goto_review()
+        self.fill_review("BLOCKED")
+        self.must_mutate("advance")
+        self.assertTrue(load_state(self.target)["circuit_broken"])
+        self.must_mutate("reset-breaker")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "BUILD")
+        self.assert_unsealed(state, before)
+
+    def test_unseal_on_rework_leaving_a_sealed_review(self):
+        """No route leaves REVIEW today, so force one: rework must still restore."""
+        state, before = self.goto_review()
+        state["stage"] = "CLOSE_LOOP"
+        write_state_polled(self.target, state)
+        self.must_mutate("rework", "--feedback", "measure it again")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "MEASURE")
+        self.assert_unsealed(state, before)
+
+    def test_unseal_on_next_bolt_is_defensive(self):
+        state, before = self.goto_review()
+        self.fill_review("APPROVED")
+        self.must_mutate("advance")
+        # Simulate an interrupted restore: the files are back, but the record
+        # survived (and a stale copy sits in .sealed/).
+        sealed_dir = self.target / SEALED_DIR
+        sealed_dir.mkdir(parents=True, exist_ok=True)
+        (sealed_dir / "05_evidence.md").write_bytes(b"stale\n")
+        state = load_state(self.target)
+        state["sealed_files"] = [{
+            "path": EVIDENCE.as_posix(),
+            "sealed": (SEALED_DIR / "05_evidence.md").as_posix(),
+            "sha256": "",
+        }]
+        write_state_polled(self.target, state)
+        self.commit_all("bolt1")
+        self.must_mutate("next-bolt")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "BUILD")
+        self.assertEqual(state["sealed_files"], [])
+        self.assertFalse(sealed_dir.exists(), "next-bolt must clear a stale seal")
+        # the stale copy overwrote the evidence: the real one was already gone,
+        # so the file exists again (never deleted) and the bolt advanced.
+        self.assertTrue((self.target / EVIDENCE).exists())
+
+    def test_close_loop_while_sealed_archives_restored_files(self):
+        """A loop that somehow closes while sealed must not orphan the files."""
+        state, before = self.goto_review()
+        self.assert_sealed(state)
+        # Fabricate the closing stage, as if the machine were driven past REVIEW.
+        state["stage"] = "CLOSE_LOOP"
+        write_state_polled(self.target, state)
+        self.fill_medicoes()
+        self.fill_next_loop()
+        self.must_mutate("close-loop")
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "DONE")
+        self.assertEqual(state["sealed_files"], [])
+        self.assertFalse((self.target / SEALED_DIR).exists(),
+                         "close-loop must leave nothing behind in .sealed/")
+        hist = self.target / ".loops" / "history" / "loop_01"
+        self.assertEqual(sha256_of(hist / "05_evidence.md"), before["05_evidence.md"],
+                         "the archive must hold the evidence, byte-identical")
+        self.assertEqual(sha256_of(hist / "bolts" / "bolt_01.md"), before["bolt_01.md"],
+                         "the archive must hold the bolt report, byte-identical")
+
+    def test_doctor_passes_during_review(self):
+        self.goto_review()
+        r = self.must("doctor")
+        self.assertIn("PASS  seal: 2 file(s) sealed for blind review", r.stdout)
+        self.assertNotIn("FAIL  seal", r.stdout)
+
+    def test_doctor_flags_a_seal_that_outlived_its_review(self):
+        state, _ = self.goto_review()
+        state["stage"] = "BUILD"
+        write_state_polled(self.target, state)
+        r = self.must("doctor")
+        self.assertIn("WARN  seal:", r.stdout)
+        self.assertIn("still sealed in stage BUILD", r.stdout)
+
+    def test_seal_dir_is_blocked_by_the_guard_in_both_modes(self):
+        # The seal is only worth anything if the hook refuses to let a worker
+        # read it. devin_guard is exercised end-to-end in tests/test_devin_guard.py;
+        # this asserts the reason the sealing code depends on.
+        guard_path = self.target / ".loops" / "hooks" / "devin_guard.py"
+        spec = importlib.util.spec_from_file_location("guard_for_seal_test", guard_path)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        ws = self.target / ".loops"
+        for mode in ("worker", "human"):
+            env = dict(os.environ)
+            env.pop("LOOPS_MODE", None)
+            if mode == "worker":
+                env["LOOPS_MODE"] = "worker"
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                reason = guard.protected_path_reason(
+                    ".loops/.sealed/05_evidence.md", ws)
+                self.assertIsNotNone(reason, f".sealed must be protected in {mode} mode")
+                self.assertIn("sealed", reason)
+
+    def test_installed_gitignore_covers_the_seal(self):
+        text = (self.target / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn(".loops/.sealed/", text)
+        # a reinstall does not duplicate it
+        r = subprocess.run(
+            [sys.executable, str(INSTALL_PY), str(self.target), "--mkdir"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = (self.target / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines.count(".loops/.sealed/"), 1,
+                         f".loops/.sealed/ duplicated on reinstall: {lines}")
+
+
+class TestBlindReviewSealingTotality(unittest.TestCase):
+    """A failed seal or restore must never lose a file or corrupt the state."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.ws = loops_core.Workspace(str(self.root / ".loops"))
+        self.ws.artifacts_dir.mkdir(parents=True)
+        self.ws.bolts_dir.mkdir(parents=True)
+        self.state = dict(loops_core.DEFAULT_STATE)
+        self.state["bolt"] = 1
+        self.evidence = self.ws.artifact("05_evidence.md")
+        self.bolt = self.ws.bolt_path(1)
+        self.evidence.write_text("# evidence\n", encoding="utf-8")
+        self.bolt.write_text("# bolt 01\n", encoding="utf-8")
+        self.digests = {
+            "evidence": hashlib.sha256(self.evidence.read_bytes()).hexdigest(),
+            "bolt": hashlib.sha256(self.bolt.read_bytes()).hexdigest(),
+        }
+
+    def tearDown(self):
+        # restore write permissions so TemporaryDirectory can clean up
+        for p in [self.ws.sealed_dir, self.ws.bolts_dir, self.ws.artifacts_dir,
+                  self.root / ".loops"]:
+            if p.exists():
+                os.chmod(p, 0o755)
+        self.tmp.cleanup()
+
+    def test_missing_file_is_simply_not_sealed(self):
+        self.bolt.unlink()
+        sealed = loops_core.seal_review_inputs(self.ws, self.state)
+        self.assertEqual(sealed, 1)
+        self.assertEqual([e["path"] for e in self.state["sealed_files"]],
+                         [".loops/artifacts/05_evidence.md"])
+        self.assertFalse(self.evidence.exists())
+        self.assertTrue((self.ws.sealed_dir / "05_evidence.md").exists())
+
+    def test_seal_rolls_back_and_raises_when_a_move_fails(self):
+        # A file where .loops/.sealed/ should be a directory makes the seal
+        # impossible: the policy is to raise, not to half-seal.
+        self.ws.sealed_dir.write_text("not a directory\n", encoding="utf-8")
+        with self.assertRaises(OSError):
+            loops_core.seal_review_inputs(self.ws, self.state)
+        self.assertEqual(self.state["sealed_files"], [])
+        self.assertTrue(self.evidence.exists(), "a failed seal must leave the evidence in place")
+        self.assertTrue(self.bolt.exists(), "a failed seal must leave the bolt report in place")
+
+    def test_seal_rolls_back_after_a_partial_move(self):
+        """If the second move fails, the first is undone."""
+        original_move = loops_core.shutil.move
+        calls = {"n": 0}
+
+        def flaky_move(src, dest):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated move failure")
+            return original_move(src, dest)
+
+        loops_core.shutil.move = flaky_move
+        try:
+            with self.assertRaises(OSError):
+                loops_core.seal_review_inputs(self.ws, self.state)
+        finally:
+            loops_core.shutil.move = original_move
+        self.assertEqual(self.state["sealed_files"], [])
+        self.assertEqual(hashlib.sha256(self.evidence.read_bytes()).hexdigest(),
+                         self.digests["evidence"])
+        self.assertEqual(hashlib.sha256(self.bolt.read_bytes()).hexdigest(),
+                         self.digests["bolt"])
+
+    def test_failed_restore_keeps_the_entry_and_the_file(self):
+        loops_core.seal_review_inputs(self.ws, self.state)
+        self.assertEqual(len(self.state["sealed_files"]), 2)
+        # Make the destination unwritable so the restore cannot complete.
+        os.chmod(self.ws.bolts_dir, 0o500)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                restored, remaining = loops_core.unseal_review_inputs(self.ws, self.state)
+        finally:
+            os.chmod(self.ws.bolts_dir, 0o755)
+        self.assertIn("could not restore sealed file", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(remaining, 1, "the unrestored entry must stay recorded")
+        self.assertEqual(len(self.state["sealed_files"]), 1)
+        # Nothing was deleted: the bolt report is still in .sealed/.
+        self.assertTrue((self.ws.sealed_dir / "bolt_01.md").exists())
+        self.assertEqual(
+            hashlib.sha256((self.ws.sealed_dir / "bolt_01.md").read_bytes()).hexdigest(),
+            self.digests["bolt"],
+        )
+        # ...and a later retry finishes the job.
+        restored, remaining = loops_core.unseal_review_inputs(self.ws, self.state)
+        self.assertEqual((restored, remaining), (1, 0))
+        self.assertEqual(self.state["sealed_files"], [])
+        self.assertFalse(self.ws.sealed_dir.exists())
+        self.assertEqual(hashlib.sha256(self.bolt.read_bytes()).hexdigest(),
+                         self.digests["bolt"])
+
+    def test_unseal_is_idempotent_and_tolerant(self):
+        # nothing sealed: a no-op, never an error
+        self.assertEqual(loops_core.unseal_review_inputs(self.ws, self.state), (0, 0))
+        self.assertEqual(loops_core.unseal_review_inputs(self.ws, {}), (0, 0))
+        loops_core.seal_review_inputs(self.ws, self.state)
+        loops_core.unseal_review_inputs(self.ws, self.state)
+        self.assertEqual(loops_core.unseal_review_inputs(self.ws, self.state), (0, 0))
+        self.assertEqual(hashlib.sha256(self.evidence.read_bytes()).hexdigest(),
+                         self.digests["evidence"])
+
+    def test_unseal_on_exit_never_raises(self):
+        loops_core.seal_review_inputs(self.ws, self.state)
+
+        def boom(ws, state):
+            raise RuntimeError("simulated")
+
+        original = loops_core.unseal_review_inputs
+        loops_core.unseal_review_inputs = boom
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                loops_core.unseal_on_exit(self.ws, self.state)  # must not raise
+        finally:
+            loops_core.unseal_review_inputs = original
+        self.assertIn("could not unseal review files", err.getvalue())
+        self.assertEqual(len(self.state["sealed_files"]), 2, "the record must survive")
+
+    def test_entry_shape_round_trips_through_json(self):
+        loops_core.seal_review_inputs(self.ws, self.state)
+        round_tripped = json.loads(json.dumps(self.state))
+        restored, remaining = loops_core.unseal_review_inputs(self.ws, round_tripped)
+        self.assertEqual((restored, remaining), (2, 0))
+        self.assertEqual(round_tripped["sealed_files"], [])
+
+
+class TestBlindReviewSealingUnit(unittest.TestCase):
+    """The helpers are pure enough to pin their contracts directly."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.ws = loops_core.Workspace(str(self.root / ".loops"))
+        self.ws.artifacts_dir.mkdir(parents=True)
+        self.ws.bolts_dir.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_sealed_dir_is_under_the_workspace(self):
+        self.assertEqual(self.ws.sealed_dir, self.root / ".loops" / ".sealed")
+
+    def test_rel_round_trip(self):
+        target = self.ws.artifact("05_evidence.md")
+        rel = loops_core._rel_to_root(self.ws, target)
+        self.assertEqual(rel, ".loops/artifacts/05_evidence.md")
+        self.assertEqual(loops_core._resolve_rel(self.ws, rel), target)
+
+    def test_review_seal_targets_are_the_evidence_and_this_bolts_report(self):
+        pairs = loops_core.review_seal_targets(self.ws, 3)
+        self.assertEqual([name for _, name in pairs], ["05_evidence.md", "bolt_03.md"])
+        self.assertEqual(pairs[1][0], self.ws.bolt_path(3))
+
+    def test_sealing_nothing_clears_the_record(self):
+        state = dict(loops_core.DEFAULT_STATE)
+        state["sealed_files"] = [{"path": "x", "sealed": "y", "sha256": ""}]
+        self.assertEqual(loops_core.seal_review_inputs(self.ws, state), 0)
+        self.assertEqual(state["sealed_files"], [])
 
 
 if __name__ == "__main__":
