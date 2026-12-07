@@ -115,13 +115,98 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
     def test_spec_write_blocked_when_frozen(self):
-        (self.ws / "state.json").write_text(json.dumps({"spec_hash": "abc123"}), encoding="utf-8")
+        # Session 13 (A1): a frozen spec is only editable where `amend-spec`
+        # accepts it (BUILD / BOLT_CHECK). Everywhere else the write is refused.
+        (self.ws / "state.json").write_text(
+            json.dumps({"spec_hash": "abc123", "stage": "REVIEW"}), encoding="utf-8")
         r = self.run_guard("write-guard", self.payload(file_path=".loops/artifacts/04_spec.md"))
         self.assertEqual(r.returncode, 2)
+        self.assertIn("frozen", r.stderr)
+        self.assertIn("only at BUILD or BOLT_CHECK via amend-spec", r.stderr)
 
     def test_spec_write_allowed_before_freeze(self):
         r = self.run_guard("write-guard", self.payload(file_path=".loops/artifacts/04_spec.md"))
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    # --- Session 13 A1: the freeze is a stage rule, not a blanket ban ----------
+    #
+    # The digest check at `gate` is what actually enforces the freeze (exit 2).
+    # The hook only answers "is editing legal right now": it is at BUILD and
+    # BOLT_CHECK, the two stages `amend-spec` accepts, because the documented
+    # amend flow is "edit 04_spec.md, then amend-spec to re-freeze and audit it".
+
+    def set_frozen_stage(self, stage):
+        (self.ws / "state.json").write_text(
+            json.dumps({"spec_hash": "abc123", "stage": stage}), encoding="utf-8")
+
+    def test_spec_write_allowed_at_build_and_bolt_check_when_frozen(self):
+        for stage in ("BUILD", "BOLT_CHECK"):
+            self.set_frozen_stage(stage)
+            for tool in ("edit", "write", "Edit", "Write"):
+                r = self.run_guard("write-guard", self.payload(
+                    file_path=".loops/artifacts/04_spec.md", tool_name=tool))
+                self.assertAllowed(r)
+            r = self.run_guard("write-guard", self.payload(
+                file_path=str(self.ws / "artifacts" / "04_spec.md")))
+            self.assertAllowed(r)
+
+    def test_spec_write_blocked_in_every_other_stage_when_frozen(self):
+        stages = ("SEED", "SCAN", "PROTOTYPE", "PROTO_CHECK", "SPEC",
+                  "SPEC_APPROVAL", "GATE", "REVIEW", "PUBLISH", "MEASURE",
+                  "DEPLOY_CONFIRM", "CLOSE_LOOP", "DONE", "", "NOT_A_STAGE")
+        for stage in stages:
+            self.set_frozen_stage(stage)
+            r = self.run_guard("write-guard", self.payload(
+                file_path=".loops/artifacts/04_spec.md"))
+            self.assertBlocked(r, "frozen")
+            self.assertIn("only at BUILD or BOLT_CHECK via amend-spec", r.stderr)
+
+    def test_spec_write_allowed_at_build_even_when_state_is_unreadable(self):
+        """A frozen spec with a corrupt state.json is still editable nowhere
+        special: the stage reads as "" so the write is refused (defensive)."""
+        (self.ws / "state.json").write_text(
+            json.dumps({"spec_hash": "abc123"}), encoding="utf-8")  # no stage key
+        self.assertBlocked(self.run_guard("write-guard", self.payload(
+            file_path=".loops/artifacts/04_spec.md")))
+        for blob in ("", "not json", "[]", '{"stage": 42}', "null"):
+            (self.ws / "state.json").write_text(blob, encoding="utf-8")
+            r = self.run_guard("write-guard", self.payload(
+                file_path=".loops/artifacts/04_spec.md"))
+            self.assertEqual(r.returncode, 0, f"{blob!r}: a corrupt state means no freeze "
+                                              f"is known, so the hook stays out of the way")
+
+    def test_spec_shell_write_follows_the_same_stage_rule(self):
+        """The heredoc path and the edit-tool path now agree."""
+        self.set_frozen_stage("BUILD")
+        self.assertAllowed(self.run_guard("exec-guard", self.payload(
+            command="echo x >> .loops/artifacts/04_spec.md")))
+        self.assertAllowed(self.run_guard("exec-guard", self.payload(
+            command="python -c \"open('.loops/artifacts/04_spec.md','w').write('x')\"")))
+        self.set_frozen_stage("REVIEW")
+        self.assertBlocked(self.run_guard("exec-guard", self.payload(
+            command="echo x >> .loops/artifacts/04_spec.md")))
+        self.assertBlocked(self.run_guard("exec-guard", self.payload(
+            command="python -c \"open('.loops/artifacts/04_spec.md','w').write('x')\"")))
+
+    def test_guard_spec_stages_match_the_cli(self):
+        """SPEC_AMEND_STAGES mirrors AMEND_SPEC_STAGES in loops.py."""
+        import importlib.util
+        core = REPO_ROOT / "loops_harness" / "payload" / "core" / "loops.py"
+        spec = importlib.util.spec_from_file_location("loops_core_for_guard_sync", core)
+        loops = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(loops)
+        guard_spec = importlib.util.spec_from_file_location("guard_for_stage_sync", GUARD)
+        guard = importlib.util.module_from_spec(guard_spec)
+        guard_spec.loader.exec_module(guard)
+        self.assertEqual(set(guard.SPEC_AMEND_STAGES), set(loops.AMEND_SPEC_STAGES),
+                         "the guard and the CLI must agree on where amending is legal")
+
+    def test_an_unfrozen_spec_is_editable_in_every_stage(self):
+        for stage in ("SEED", "SPEC", "REVIEW", ""):
+            (self.ws / "state.json").write_text(
+                json.dumps({"spec_hash": "", "stage": stage}), encoding="utf-8")
+            self.assertAllowed(self.run_guard("write-guard", self.payload(
+                file_path=".loops/artifacts/04_spec.md")))
 
     # --- the project core: human-owned, worker-proof ----------------------------
 

@@ -75,9 +75,17 @@ def approval_path(ws, session_id, prompt_id):
     return ws / ".approvals" / f"{sanitize_id(session_id)}_{sanitize_id(prompt_id)}.json"
 
 
+# Stages in which amending a frozen spec is legal. This mirrors
+# AMEND_SPEC_STAGES in loops.py (cmd_amend_spec); tests/test_devin_guard.py
+# pins the two together.
+SPEC_AMEND_STAGES = ("BUILD", "BOLT_CHECK")
+
+
 def spec_is_frozen(ws):
     try:
         state = json.loads((ws / "state.json").read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            return False
         return bool(state.get("spec_hash"))
     except Exception:
         return False
@@ -127,7 +135,17 @@ def protected_path_reason(path_str, ws):
     if worker_mode() and rel in ("core.md", "core.json"):
         return f"{rel} is human-owned; workers never edit the project core"
     if rel == "artifacts/04_spec.md" and spec_is_frozen(ws):
-        return "04_spec.md is frozen (spec_hash set); edits invalidate the digest"
+        # The freeze is enforced by the CLI: `gate` compares the SHA-256 digest
+        # and exits 2 on any edit that did not come through `amend-spec`. This
+        # hook therefore only answers "is editing legal *right now*". It is, at
+        # BUILD and BOLT_CHECK — the stages `amend-spec` accepts — because that
+        # is the documented amend flow: edit 04_spec.md, then amend-spec to
+        # re-freeze and audit it. Blocking the edit everywhere made that flow
+        # impossible for `edit`-tool users while shell heredocs slipped past it.
+        if state_stage(ws) in SPEC_AMEND_STAGES:
+            return None
+        return ("04_spec.md is frozen; amending is legal only at BUILD or "
+                "BOLT_CHECK via amend-spec")
     return None
 
 

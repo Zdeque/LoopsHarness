@@ -2852,6 +2852,17 @@ def build_next_json(ws, state, cfg, text_msg):
         out["role"] = role
         out["subagent_profile"] = f"loops-{role}"
         out["prompt"] = dispatch_prompt(stage, state, cfg, ws)
+        # `question` belongs to WAIT_HUMAN (it is the thing the human answers).
+        # A dispatch is not a question: the orchestrator's job here is to spawn
+        # the worker, and a compliant one never looks at anything else. What a
+        # dispatch may offer instead of dispatching goes in `options` — the
+        # same option objects WAIT_HUMAN carries, meaning "you may do one of
+        # these *instead* of dispatching".
+        #
+        # Contract: `options` is omitted entirely when there is nothing to
+        # offer. The key is present only when at least one option exists, so a
+        # dispatch with no escape hatch is byte-for-byte the pre-feature
+        # payload (test_run_worker pins that shape).
         if stage == "BUILD":
             # The escape hatch, offered where a real build discovers it needs
             # one. Never recommended — the recommended action at BUILD is to
@@ -2859,7 +2870,9 @@ def build_next_json(ws, state, cfg, text_msg):
             # provably wrong does not deadlock the orchestrator.
             q, artifacts = compute_question(ws, state, cfg)
             out["artifacts"] = artifacts
-            out["question"] = q
+            opts = list((q or {}).get("options") or [])
+            if opts:
+                out["options"] = opts
         return out
 
     out["directive"] = "UNKNOWN"
@@ -3672,6 +3685,17 @@ def cmd_run_worker(ws, args):
     # The real advance: same validation, same transition, same audit, same
     # chained directive. A validation failure exits 1 with the machine intact.
     advance_state(ws, state)
+    # Success clears the failure channel, exactly as REVIEW-APPROVED does after
+    # a passing gate: a stale last_error.txt would otherwise ride along into the
+    # next builder's prompt as if it described the current attempt. Cleared only
+    # after the advance succeeded — a failed advance has its own error to report
+    # (and advance's validation message is what the next worker must see).
+    le = ws.artifact("last_error.txt")
+    if le.exists():
+        try:
+            le.unlink()
+        except OSError:
+            pass
 
 
 def _write_worker_error(ws, text):

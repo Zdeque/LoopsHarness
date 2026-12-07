@@ -414,19 +414,31 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
     """`next --json` surfaces the escape hatch where it is legal, never first."""
 
     def amend_option(self, payload):
-        q = payload.get("question") or {}
-        opts = [o for o in q.get("options", []) if " amend-spec " in f" {o.get('command', '')} "]
-        self.assertEqual(len(opts), 1, f"expected exactly one amend option in {q}")
-        return q, opts[0]
+        """The single amend option, read from wherever the directive carries it.
+
+        WAIT_HUMAN carries options inside `question`; a DISPATCH_WORKER payload
+        carries them at the top level as `options` ("what you may do instead of
+        dispatching") and never carries a `question` at all (Session 13 A2).
+        """
+        if payload["directive"] == "DISPATCH_WORKER":
+            self.assertNotIn("question", payload,
+                             "a dispatch must not carry a question")
+            opts = payload.get("options") or []
+        else:
+            q = payload.get("question") or {}
+            opts = q.get("options") or []
+        amend = [o for o in opts if " amend-spec " in f" {o.get('command', '')} "]
+        self.assertEqual(len(amend), 1, f"expected exactly one amend option in {opts}")
+        return opts, amend[0]
 
     def test_build_next_json_offers_amend(self):
         self.goto_frozen_build()
         payload = json.loads(self.must("next", "--json").stdout)
         self.assertEqual(payload["directive"], "DISPATCH_WORKER")
         self.assertEqual(payload["stage"], "BUILD")
-        q, opt = self.amend_option(payload)
+        opts, opt = self.amend_option(payload)
         self.assertFalse(opt["recommended"], "the amend option is never the recommendation")
-        self.assertFalse(any(o["recommended"] for o in q["options"]),
+        self.assertFalse(any(o["recommended"] for o in opts),
                          "at BUILD nothing is recommended over dispatching the builder")
         # a usable template: both placeholders, and the required flags
         self.assertIn("--approved-by {approver}", opt["command"])
@@ -441,11 +453,11 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
         write_state_polled(self.target, state)
         payload = json.loads(self.must("next", "--json").stdout)
         self.assertEqual(payload["directive"], "WAIT_HUMAN")
-        q, opt = self.amend_option(payload)
+        opts, opt = self.amend_option(payload)
         self.assertFalse(opt["recommended"])
         self.assertIn("--approved-by {approver}", opt["command"])
         self.assertIn("--reason \"{feedback}\"", opt["command"])
-        self.assertEqual(q["options"][0]["label"], "Next bolt", "the recommendation is unchanged")
+        self.assertEqual(opts[0]["label"], "Next bolt", "the recommendation is unchanged")
         # the template actually runs: substitute the placeholders and execute it
         command = opt["command"].replace("{approver}", "Ana")
         command = command.replace("{feedback}", "bolt 02 needs the helper module")
@@ -461,9 +473,26 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
             state["stage"] = stage
             write_state_polled(self.target, state)
             payload = json.loads(self.must("next", "--json").stdout)
-            q = payload.get("question") or {}
-            commands = " ".join(o.get("command") or "" for o in q.get("options", []))
+            opts = self.all_options(payload)
+            commands = " ".join(o.get("command") or "" for o in opts)
             self.assertNotIn("amend-spec", commands, f"stage {stage} must not offer amend-spec")
+
+    def test_worker_stages_other_than_build_offer_no_options(self):
+        """A dispatch offers `options` only where an escape hatch exists."""
+        self.goto_frozen_build()
+        for stage in ("SCAN", "PROTOTYPE", "SPEC", "REVIEW", "PUBLISH", "MEASURE"):
+            state = load_state(self.target)
+            state["stage"] = stage
+            write_state_polled(self.target, state)
+            payload = json.loads(self.must("next", "--json").stdout)
+            self.assertEqual(payload["directive"], "DISPATCH_WORKER", stage)
+            self.assertNotIn("question", payload, stage)
+            self.assertNotIn("options", payload, f"{stage}: nothing to offer instead")
+
+    def all_options(self, payload):
+        if "question" in payload:
+            return (payload.get("question") or {}).get("options") or []
+        return payload.get("options") or []
 
 
 class TestAmendSpecGuard(unittest.TestCase):

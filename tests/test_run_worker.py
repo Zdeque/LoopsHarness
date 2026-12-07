@@ -106,12 +106,15 @@ class TestDefaultIsInert(RunWorkerCase):
             self.assertNotIn("command", payload, f"{stage}: no local command may be offered")
             self.assertIn("prompt", payload, stage)
             self.assertEqual(payload["subagent_profile"], "loops-" + payload["role"], stage)
+            # `question` belongs to WAIT_HUMAN only: a dispatch never carries one
+            self.assertNotIn("question", payload, stage)
             # exact key set of the pre-feature payload (BUILD also carries the
-            # escape-hatch question and artifacts)
+            # escape-hatch options and artifacts; `options` is omitted when there
+            # is nothing to offer — see build_next_json)
             expected = {"directive", "stage", "loop", "bolt", "message", "approver_hint",
                         "role", "subagent_profile", "prompt"}
             if stage == "BUILD":
-                expected |= {"artifacts", "question"}
+                expected |= {"artifacts", "options"}
             self.assertEqual(set(payload), expected, stage)
 
     def test_next_text_is_the_prompt_at_build(self):
@@ -308,6 +311,49 @@ class TestRunWorkerFailure(RunWorkerCase):
         err = (self.target / ".loops" / "artifacts" / "last_error.txt").read_text(encoding="utf-8")
         self.assertIn("earlier findings", err)
         self.assertIn("WORKER_RUN_FAIL", err)
+
+    # --- Session 13 A3: success clears the failure channel --------------------
+
+    def last_error_path(self):
+        return self.target / ".loops" / "artifacts" / "last_error.txt"
+
+    def test_success_clears_a_stale_last_error(self):
+        """A stale failure must not ride into the next builder's prompt."""
+        capture = self.target / "captured.md"
+        self.set_runner(self.fake_runner(capture))
+        self.goto_valid_scan()
+        self.fill_sinais()
+        self.write_artifact("last_error.txt", "Gate/plugin failure: Lint\nstale\n")
+        self.must("next")
+        self.must("run-worker")
+        self.assertFalse(self.last_error_path().exists(),
+                         "a successful run-worker must unlink the stale last_error.txt")
+
+    def test_failure_keeps_last_error(self):
+        capture = self.target / "captured.md"
+        self.set_runner(self.fake_runner(capture, exit_code=1))
+        self.goto_valid_scan()
+        self.fill_sinais()
+        self.write_artifact("last_error.txt", "Gate/plugin failure: Lint\nstale\n")
+        self.must("next")
+        self.run_cmd("run-worker")
+        text = self.last_error_path().read_text(encoding="utf-8")
+        self.assertIn("stale", text, "a failure must not clear the prior error")
+        self.assertIn("WORKER_RUN_FAIL", text)
+
+    def test_advance_failure_keeps_the_error_channel(self):
+        """A worker that exits 0 but delivers nothing does not clear last_error:
+        the advance validation failure is what the next worker must read."""
+        capture = self.target / "captured.md"
+        self.set_runner(self.fake_runner(capture))
+        self.goto_valid_scan()  # 01_sinais.md left at the template: advance refuses
+        self.write_artifact("last_error.txt", "prior failure\n")
+        self.must("next")
+        r = self.run_cmd("run-worker")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(self.last_error_path().exists(),
+                        "a failed advance must not clear the error channel")
+        self.assertIn("prior failure", self.last_error_path().read_text(encoding="utf-8"))
 
 
 class TestRunWorkerGuards(RunWorkerCase):
