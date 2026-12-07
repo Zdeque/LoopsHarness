@@ -14,25 +14,29 @@
   </p>
 </div>
 
-One nucleus, one electron, one loop — the hydrogen atom on the tin is the method: find the innermost core of what you're building, then orbit it one loop at a time.
+## Why LOOPS exists
 
-**LOOPS is a deterministic, zero-dependency Python state machine** that forces agent-driven development through the checkpoints where a person actually decides: scope, prototype, spec, ship, and what happens next.
+LOOPS is a harness for building software with AI agents — a small state machine, embedded in your repository, that decides nothing and enforces everything.
 
-Zero runtime dependencies. The package is pure standard-library Python — and the copy it embeds in your project needs nothing but Python itself.
+It exists because speed was never the bottleneck. Agents already write code faster than anyone can read it. What they do not do is own decisions: they pick a scope without asking, write a thousand lines before you have seen one, and report checks as green that may never have run. The failure mode of agent-driven development is not slow output — it is unowned decisions at high speed.
 
-## The problem it solves
+The usual fix is a rules file: *ask before big decisions, prototype first, review the diff*. Rules written in prose are decoration. The agent follows them until it doesn't, and afterward you cannot tell whether a check ran, passed, or was quietly skipped.
 
-Ask an agent to build something and it will happily write a thousand lines before you have seen a single one — wrong scope, wrong assumptions, no way back short of "start over." The usual fixes are rituals written in a rules file: *ask before big decisions*, *prototype first*, *review the diff*. Rules written in prose are decoration. The agent follows them until it doesn't, and you can't tell afterward whether a check ran, passed, or was quietly skipped.
+LOOPS is built on two bets. First: **your judgment is the scarce resource.** The machine's job is to protect it — every decision that matters is forced to the surface, presented as a small number of real options with one recommendation, and recorded under your name. Everything else is designed to be fast. Second: **meaning before mechanism.** Enforcement without purpose is bureaucracy. Before anything is built, the project states its core — what it is, what it solves, what survives every cut — and every agent reads it before anything else.
 
-LOOPS turns those rituals into a state machine with teeth:
+## The core of the project
 
-- **The agent cannot skip ahead.** Every stage transition is validated by code — required artifacts, linted content, fresh work since the last attempt.
-- **The spec is frozen when you approve it.** A normalized SHA-256 digest is checked before every gate run. One edited character and the gate refuses to run (exit 2).
-- **Builders are fenced in.** Each work slice declares its files up front; the gate diffs against the slice's start commit and fails anything out of scope.
-- **Every human decision is recorded with your name** — and the CLI rejects names that look like an AI signing for you.
-- **Failures are loud and specific.** Unconfigured gates, missing git, hanging test commands: distinct exit codes, full raw logs per attempt, and an audit log that is hash-chained so tampering shows.
+The architecture is concentric rings, like the atom on the tin.
 
-## How it works
+At the center: **you, and what you mean.** Written once per project in `.loops/core.md` — what the project is about, what it solves, what survives the stripping test: *cut features, polish, platforms, one at a time — is it still itself?* Whatever survives every cut is the core. Inspirations are recorded with their *why*, because a reference without its why is decoration. Every worker reads the core before anything else — the single exception to isolation — so agents stop guessing and assumptions shrink.
+
+The next ring: **the seed.** Each loop states how it serves the core. A loop that cannot answer is not ready to run.
+
+The outer rings: **the lifecycle** — scan, prototype, spec, bolts, publish, measure — where workers do the work, one at a time, each with only the inputs its role allows.
+
+Three roles, strictly separated: workers work, the orchestrator drives, the human decides. Neither of the first two ever does the other's job.
+
+## The loop, technically
 
 Two concentric loops. The **outer loop** is a product lifecycle; the **inner loop** slices production work into bolts small enough to implement, gate, and blind-review in one worker pass:
 
@@ -42,8 +46,6 @@ SEED ──▶ SCAN ──▶ PROTOTYPE ──▶ SPEC ──▶ BUILD ──▶
                    fail fast     you       you gate   you        facts
                    before spec   freeze    & review   deploy     only
 ```
-
-Three roles, strictly separated:
 
 | Role | Who | Can do |
 | :--- | :--- | :--- |
@@ -59,7 +61,29 @@ python .loops/loops.py next --json
 
 The JSON says what happens next: `DISPATCH_WORKER` (with the worker's verbatim prompt), `RUN_LOCAL` (the exact gate command), or `WAIT_HUMAN` — a structured question with one recommended option and the exact CLI command each choice maps to. On Devin CLI/Desktop these become real `ask_user_question` prompts; on any other platform they are plain text a human or agent can follow.
 
-One checkpoint, as it actually feels:
+A bolt, end to end:
+
+```
+BUILD      worker implements bolt 01 inside its declared file scope
+   │
+GATE       spec digest verified → scope diff clean → your lint/test/build run
+   │       (timeouts enforced, full logs saved per attempt)
+   │
+REVIEW     a fresh worker audits only the git diff against the spec,
+   │       blind — no build logs, no commit messages, nothing to anchor on
+   │
+BOLT_CHECK you decide: next-bolt, steer with feedback, or finish-build
+```
+
+Don't like what a worker produced? At any checkpoint:
+
+```bash
+python .loops/loops.py rework --feedback "the scan misses the CLI-only constraint" --approved-by "Ana"
+```
+
+The work goes back to its worker with your feedback verbatim — no manual edits, no context smuggling.
+
+## What a checkpoint feels like
 
 ```
 agent:  The scan is ready. Three slices, one recommended:
@@ -81,15 +105,26 @@ agent:  [runs] choose --option "B" --approved-by "Ana Silva"
 
 You are never presented with a finished plan to rubber-stamp. You are presented with a small number of real options, one recommendation, and the reasoning — and the machine records what you picked, under your name.
 
-## The innermost ring
+## Rules have mechanisms
 
-Enforcement is half the design. The other half is *what the enforcement serves*.
+This is the point of the project. A non-exhaustive list:
 
-Before the first loop runs, the orchestrator interviews you for the project's **core** — what it is about, what it solves, and what survives the stripping test: *cut features, polish, platforms, one at a time — is it still itself?* Whatever survives every cut is the core. Inspirations are interrogated the same way — not just *what* inspires you, but *why this one and not its obvious alternative*, what to take, what to leave behind. A reference without its why is decoration.
+| Rule | Mechanism |
+| :--- | :--- |
+| Spec frozen after approval | SHA-256 digest checked before every gate (exit 2) |
+| Human approval recorded | `--approved-by` validated, AI-looking names rejected (exit 5) |
+| Workers can't drive the machine | `LOOPS_MODE=worker` guard (exit 3) |
+| Gates actually configured | blank commands exit 4 — never silently "pass" |
+| Gates don't hang | per-gate timeouts; `TIMEOUT` is a failure |
+| Evidence is real | full raw logs in `evidence/bolt_XX/attempt_NN/`, linked from the report |
+| Bolt file scope | git diff vs the bolt's start commit |
+| Fresh work per attempt | baseline hashes; unchanged output blocks `advance` |
+| Objective acceptance criteria | lint blocks subjective words ("fast", "clean", "robust"…) in spec ACs |
+| Honest metrics | undated/unsourced numbers block; `NOT MEASURED` is always valid |
+| No AI slop in artifacts | a style guide plus trope warnings on `advance` |
+| History is immutable | hash-chained `audit.log`; `doctor` verifies the chain |
 
-The result lives in `.loops/core.md` + `.loops/core.json` — written once per project, owned by you, and the **single exception to worker isolation**: every worker reads it before anything else. It never widens what a worker may do; it tells them *why* they are doing it. Agents stop guessing, and the assumptions section of every artifact shrinks.
-
-Then each loop's seed answers one question above all: *how does this loop serve the core?* A loop that cannot answer is not ready to run.
+Run `python .loops/loops.py doctor` for a health report on any workspace.
 
 ## Quick start
 
@@ -105,7 +140,7 @@ No pip? Clone this repo anywhere and run `python install.py /path/to/your-projec
 
 Then hand the first steps to your agent. On Devin CLI/Desktop, `/loops` is already installed and will:
 
-1. **Interview you for the core** — once per project; see *The innermost ring* above.
+1. **Interview you for the core** — once per project; see *The core of the project* above.
 2. **Interview you for the loop's seed** — shorter: what *this* loop cuts toward the core, who it's for, how you'll know it worked. It drafts `00_seed.md` for you to correct and approve.
 3. **Propose your gate commands** — it inspects your stack (`package.json`, `pyproject.toml`, `Makefile`) and suggests concrete lint/test/build entries for `config.json`, which you confirm before they're written.
 
@@ -154,60 +189,6 @@ You don't write `.loops/config.json` by hand. During onboarding the agent inspec
 - **`worker_constraints`** — lines injected verbatim into every worker prompt. Your project's standing orders to its workers.
 - **`plugins`** — the optional `visual_proof` plugin needs Playwright (`pip install playwright && playwright install chromium`) and screenshots your pages across viewports and color schemes, failing on horizontal overflow, console errors, and HTTP errors.
 
-## A bolt, end to end
-
-```
-BUILD      worker implements bolt 01 inside its declared file scope
-   │
-GATE       spec digest verified → scope diff clean → your lint/test/build run
-   │       (timeouts enforced, full logs saved per attempt)
-   │
-REVIEW     a fresh worker audits only the git diff against the spec,
-   │       blind — no build logs, no commit messages, nothing to anchor on
-   │
-BOLT_CHECK you decide: next-bolt, steer with feedback, or finish-build
-```
-
-Don't like what a worker produced? At any checkpoint:
-
-```bash
-python .loops/loops.py rework --feedback "the scan misses the CLI-only constraint" --approved-by "Ana"
-```
-
-The work goes back to its worker with your feedback verbatim — no manual edits, no context smuggling.
-
-## Rules have mechanisms
-
-This is the point of the project. A non-exhaustive list:
-
-| Rule | Mechanism |
-| :--- | :--- |
-| Spec frozen after approval | SHA-256 digest checked before every gate (exit 2) |
-| Human approval recorded | `--approved-by` validated, AI-looking names rejected (exit 5) |
-| Workers can't drive the machine | `LOOPS_MODE=worker` guard (exit 3) |
-| Gates actually configured | blank commands exit 4 — never silently "pass" |
-| Gates don't hang | per-gate timeouts; `TIMEOUT` is a failure |
-| Evidence is real | full raw logs in `evidence/bolt_XX/attempt_NN/`, linked from the report |
-| Bolt file scope | git diff vs the bolt's start commit |
-| Fresh work per attempt | baseline hashes; unchanged output blocks `advance` |
-| Objective acceptance criteria | lint blocks subjective words ("fast", "clean", "robust"…) in spec ACs |
-| Honest metrics | undated/unsourced numbers block; `NOT MEASURED` is always valid |
-| No AI slop in artifacts | a style guide plus trope warnings on `advance` |
-| History is immutable | hash-chained `audit.log`; `doctor` verifies the chain |
-
-Run `python .loops/loops.py doctor` for a health report on any workspace.
-
-## Exit codes
-
-| Code | Meaning |
-| :--- | :--- |
-| 0 | success |
-| 1 | validation failure |
-| 2 | spec tamper — digest mismatch, gate never ran |
-| 3 | worker-mode refusal |
-| 4 | did-not-run — gates unconfigured or git missing; no retry consumed |
-| 5 | approver rejected — nothing was written |
-
 ## Devin CLI/Desktop integration
 
 Installed with `--platform devin` (the default), you also get:
@@ -236,9 +217,20 @@ Installed with `--platform devin` (the default), you also get:
 | `rework --feedback …` | send work back to its worker |
 | `doctor` | workspace health report |
 
+## Exit codes
+
+| Code | Meaning |
+| :--- | :--- |
+| 0 | success |
+| 1 | validation failure |
+| 2 | spec tamper — digest mismatch, gate never ran |
+| 3 | worker-mode refusal |
+| 4 | did-not-run — gates unconfigured or git missing; no retry consumed |
+| 5 | approver rejected — nothing was written |
+
 ## Notes
 
-- Standard library only in `core/`, `install.py` and `core/hooks/` — nothing to vendor, nothing to upgrade, nothing to break.
+- Standard library only — nothing to vendor, nothing to upgrade, nothing to break. The copy embedded in your project needs nothing but Python itself.
 - Supports Python 3.10+ on Linux, macOS, and Windows.
 - The hydrogen atom is the method: one core, one loop at a time.
 
