@@ -162,14 +162,18 @@ def merge_hooks_json(target):
         entries = list(existing.get(event, []))
         for tpl_entry in tpl.get(event, []):
             tpl_cmds = [h.get("command") for h in tpl_entry.get("hooks", [])]
-            already = False
+            matched = None
             for entry in entries:
                 entry_cmds = [h.get("command") for h in entry.get("hooks", [])]
                 if any(c in entry_cmds for c in tpl_cmds):
-                    already = True
+                    matched = entry
                     break
-            if not already:
+            if matched is None:
                 entries.append(tpl_entry)
+            elif matched.get("matcher") != tpl_entry.get("matcher"):
+                # The template's matcher widened (new platform tool names);
+                # upgrade an older LOOPS entry in place so reinstalls pick it up.
+                matched["matcher"] = tpl_entry.get("matcher")
         merged[event] = entries
     dest.parent.mkdir(parents=True, exist_ok=True)
     with open(dest, "w", encoding="utf-8") as fh:

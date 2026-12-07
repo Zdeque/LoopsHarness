@@ -1,13 +1,13 @@
 {
   "PreToolUse": [
     {
-      "matcher": "^exec$",
+      "matcher": "^(exec|Bash)$",
       "hooks": [
         { "type": "command", "command": "python .loops/hooks/devin_guard.py exec-guard" }
       ]
     },
     {
-      "matcher": "^(edit|write|apply_patch)$",
+      "matcher": "^(edit|write|apply_patch|Edit|Write|MultiEdit)$",
       "hooks": [
         { "type": "command", "command": "python .loops/hooks/devin_guard.py write-guard" }
       ]
@@ -15,7 +15,7 @@
   ],
   "PostToolUse": [
     {
-      "matcher": "^ask_user_question$",
+      "matcher": "^(ask_user_question|AskUserQuestion)$",
       "hooks": [
         { "type": "command", "command": "python .loops/hooks/devin_guard.py record" }
       ]
