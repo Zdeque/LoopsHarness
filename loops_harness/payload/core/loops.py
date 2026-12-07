@@ -481,31 +481,114 @@ def lint_metrics(text):
 
 
 def seed_missing_fields(text):
-    """C4: return list of missing required field labels from 00_seed.md.
+    """C4: return list of missing/invalid required entries from 00_seed.md.
 
-    Required: 'Core Problem / Goal' (§2), 'Primary User' (§3),
+    Required scalar fields: 'How this loop serves the core' (§1),
+    'Core Problem / Goal' (§2), 'Primary User' (§3), and
     'Observable Outcome' (§7). A value that is just a parenthetical '( ... )'
-    hint counts as empty.
+    hint counts as empty; the §1 core link also treats a value made only of
+    '<...>' placeholder tokens as empty.
+
+    §4 references must carry their why: a non-empty target with an empty
+    rationale is decoration, while a valid 'None — <reason>' escape satisfies
+    the references requirement by itself.
     """
     missing = []
-    required = [
-        ("Core Problem / Goal", "Core Problem / Goal (§2)"),
-        ("Primary User", "Primary User (§3)"),
-        ("Observable Outcome", "Observable Outcome (§7)"),
-    ]
-    for label, display in required:
-        # find the line with this label
+
+    def parenthetical_only(value):
+        return bool(re.fullmatch(r"\([^)]*\)", value.strip()))
+
+    def scalar_value(label):
         m = re.search(r"^- \*\*" + re.escape(label) + r":\*\*[ \t]*(.*)$", text, re.M)
         if not m:
+            return None
+        return m.group(1).strip()
+
+    def scalar_missing(label, display, angle_tokens_empty=False):
+        val = scalar_value(label)
+        if val is None or not val or parenthetical_only(val):
             missing.append(display)
+            return
+        if angle_tokens_empty and _core_placeholder(val):
+            missing.append(display)
+
+    # Sections 1-3, in seed order.
+    scalar_missing(
+        "How this loop serves the core",
+        "How this loop serves the core (§1)",
+        angle_tokens_empty=True,
+    )
+    scalar_missing("Core Problem / Goal", "Core Problem / Goal (§2)")
+    scalar_missing("Primary User", "Primary User (§3)")
+
+    # Section 4: references with the why. Unfilled template rows (both sides
+    # empty) count as absent rather than as malformed references.
+    reference_errors = []
+    has_valid_reference = False
+    has_valid_none_escape = False
+    why_marker_re = re.compile(r"[*]*why[*]*:", re.I)
+    reference_re = re.compile(r"^- \*\*Reference (\d+):\*\*[ \t]*(.*)$", re.M)
+    for m in reference_re.finditer(text):
+        ref_n = m.group(1)
+        raw_value = m.group(2).strip()
+        why_match = why_marker_re.search(raw_value)
+        if why_match:
+            raw_target = raw_value[:why_match.start()]
+            # The template separates target and rationale with a dash before
+            # '*why:'. Strip that delimiter (and surrounding whitespace) from
+            # the end of the target side.
+            target = re.sub(r"[—–\-\s]+$", "", raw_target).strip()
+            # Markdown often writes the label as '*why:*' (the closing '*'
+            # follows the colon). The lenient separator regex stops at the
+            # colon, so consume any immediately following asterisks as part of
+            # the separator rather than treating them as rationale text.
+            rationale_start = why_match.end()
+            while rationale_start < len(raw_value) and raw_value[rationale_start] == "*":
+                rationale_start += 1
+            rationale = raw_value[rationale_start:].strip()
+        else:
+            target = raw_value.strip()
+            rationale = ""
+
+        if parenthetical_only(target):
+            target = ""
+        if parenthetical_only(rationale):
+            rationale = ""
+
+        # Both-empty rows are unfilled template rows. A row with the why
+        # filled but no target is likewise unfilled, not a valid reference.
+        if not target:
             continue
-        val = m.group(1).strip()
-        if not val:
-            missing.append(display)
+
+        none_match = re.match(r"none\b", target, re.I)
+        if none_match:
+            remainder = target[none_match.end():]
+            reason = re.sub(r"^[\s—–\-:,]+", "", remainder).strip()
+            if reason:
+                has_valid_none_escape = True
+            else:
+                reference_errors.append(
+                    "References (§4): 'None' needs a reason — e.g. 'None — greenfield loop'"
+                )
             continue
-        # a value that is just a parenthetical hint counts as empty
-        if re.fullmatch(r"\([^)]*\)", val):
-            missing.append(display)
+
+        if not rationale:
+            reference_errors.append(
+                f"References (§4): Reference {ref_n} has a target but no why — "
+                "a reference without its why is decoration"
+            )
+        else:
+            has_valid_reference = True
+
+    missing.extend(reference_errors)
+    if not has_valid_none_escape and not has_valid_reference:
+        missing.append(
+            "References (§4): no references with their why — add one, or write "
+            "'None — greenfield loop' if this loop truly stands alone"
+        )
+
+    # Section 7 comes after the reference entries in seed order.
+    scalar_missing("Observable Outcome", "Observable Outcome (§7)")
     return missing
 
 
@@ -1964,7 +2047,7 @@ def compute_question(ws, state, cfg):
 
     Returns (question_dict, artifacts_list) or (None, artifacts_list).
     question_dict: {text, options:[{label,recommended,description,command}], notes_flag}
-    plus optional stage-specific keys (missing_fields)."""
+    plus optional stage-specific keys (phase, missing_fields, missing_core_fields)."""
     stage = state["stage"]
     artifacts = []
 
@@ -1972,6 +2055,43 @@ def compute_question(ws, state, cfg):
         artifacts.append(f".loops/artifacts/{name}")
 
     if stage == "SEED":
+        # The core gates the seed interview. validate_core is deliberately
+        # total (it never raises), so a fresh or malformed install still gets
+        # a clean CORE_INTERVIEW checkpoint rather than a traceback.
+        try:
+            core_ok, core_errors = validate_core(ws)
+        except Exception as exc:  # defensive: `next` must never traceback here
+            core_ok = False
+            core_errors = [
+                f"core validation could not complete ({type(exc).__name__}: {exc}) — "
+                "rewrite the core through the core interview"
+            ]
+        if not core_ok:
+            artifacts.extend([".loops/core.md", ".loops/core.json"])
+            opts = [
+                _opt(
+                    "Interview me for the core now",
+                    True,
+                    "Phase A: ask what the project is about, what it solves, what "
+                    "survives the stripping test, which references guide it with "
+                    "the why, and which anti-inspirations it refuses.",
+                    None,
+                ),
+                _opt("Not yet", False, "Leave the project core undefined for now.", None),
+            ]
+            opts.sort(key=lambda o: not o["recommended"])
+            q = {
+                "phase": "CORE_INTERVIEW",
+                "missing_core_fields": core_errors,
+                "text": (
+                    "Define the project core first: what are you building, what does it solve, "
+                    "what survives the stripping test, and which references guide it (with the why)?"
+                ),
+                "options": opts,
+                "notes_flag": "",
+            }
+            return q, artifacts
+
         art("00_seed.md")
         missing = []
         path = ws.artifact("00_seed.md")
@@ -1985,6 +2105,7 @@ def compute_question(ws, state, cfg):
         ]
         opts.sort(key=lambda o: not o["recommended"])
         q = {
+            "phase": "SEED_INTERVIEW",
             "text": "Is 00_seed.md filled in and ready to scan?",
             "options": opts,
             "notes_flag": "",
@@ -2247,6 +2368,15 @@ def cmd_seed(ws, args):
     require_stage(state, {"SEED"}, "seed")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
+    # The project core is load-bearing: it must exist and validate before the
+    # per-loop seed artifact is even examined.
+    core_ok, core_errors = validate_core(ws)
+    if not core_ok:
+        die(
+            "seed: the project core is missing or invalid — the core interview comes first:\n  "
+            + "\n  ".join(core_errors),
+            EXIT_FAIL,
+        )
     ok, msg = validate_artifact(ws, "00_seed.md", state["loop"])
     if not ok:
         die(msg, EXIT_FAIL)

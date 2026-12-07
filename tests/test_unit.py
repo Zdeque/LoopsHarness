@@ -6,6 +6,7 @@ No subprocesses: imports the module directly and exercises the helpers.
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -376,17 +377,64 @@ class TestBoltAllowedFilesParser(unittest.TestCase):
 
 
 class TestSeedMissingFields(unittest.TestCase):
-    def test_pristine_template_has_missing(self):
-        text = (TEMPLATES / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
-        missing = loops.seed_missing_fields(text)
-        self.assertTrue(missing, "pristine seed must report missing fields")
+    NO_REFERENCE_ERROR = (
+        "References (§4): no references with their why — add one, or write "
+        "'None — greenfield loop' if this loop truly stands alone"
+    )
+    NONE_REASON_ERROR = (
+        "References (§4): 'None' needs a reason — e.g. 'None — greenfield loop'"
+    )
+
+    def _template(self):
+        return (TEMPLATES / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
+
+    def _fill_scalar_fields(self, text, core_link="Cuts toward the innermost core."):
+        text = text.replace(
+            "- **How this loop serves the core:** ",
+            f"- **How this loop serves the core:** {core_link}",
+            1,
+        )
+        text = text.replace("- **Core Problem / Goal:** ", "- **Core Problem / Goal:** x", 1)
+        text = text.replace("- **Primary User:** ", "- **Primary User:** x", 1)
+        text = text.replace("- **Observable Outcome:**", "- **Observable Outcome:** x", 1)
+        return text
+
+    def _set_reference(self, text, number, value):
+        return re.sub(
+            rf"^- \*\*Reference {number}:\*\*.*$",
+            f"- **Reference {number}:** {value}",
+            text,
+            count=1,
+            flags=re.M,
+        )
+
+    def _filled(self):
+        text = self._fill_scalar_fields(self._template())
+        return self._set_reference(
+            text,
+            1,
+            "docs/example.md — *why:* tells the scanner which constraints matter",
+        )
+
+    def test_pristine_template_missing_entries_in_seed_section_order(self):
+        missing = loops.seed_missing_fields(self._template())
+        self.assertEqual(
+            missing,
+            [
+                "How this loop serves the core (§1)",
+                "Core Problem / Goal (§2)",
+                "Primary User (§3)",
+                self.NO_REFERENCE_ERROR,
+                "Observable Outcome (§7)",
+            ],
+        )
 
     def test_missing_displays_cite_current_section_numbers(self):
         # The seed template was renumbered when the core ring was added:
         # problem §1->§2, audience §2->§3, success §6->§7. The validation
         # displays must cite the new numbers (regression pin for the stale-message fix).
-        text = (TEMPLATES / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
-        missing = loops.seed_missing_fields(text)
+        missing = loops.seed_missing_fields(self._template())
+        self.assertIn("How this loop serves the core (§1)", missing)
         self.assertIn("Core Problem / Goal (§2)", missing)
         self.assertIn("Primary User (§3)", missing)
         self.assertIn("Observable Outcome (§7)", missing)
@@ -396,10 +444,109 @@ class TestSeedMissingFields(unittest.TestCase):
         self.assertNotIn("Observable Outcome (§6)", missing)
 
     def test_filled_passes(self):
-        text = (TEMPLATES / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
-        text = text.replace("- **Core Problem / Goal:** ", "- **Core Problem / Goal:** x")
-        text = text.replace("- **Primary User:** ", "- **Primary User:** x")
-        text = text.replace("- **Observable Outcome:**", "- **Observable Outcome:** x")
+        self.assertEqual(loops.seed_missing_fields(self._filled()), [])
+
+    def test_core_link_parenthetical_hint_counts_empty(self):
+        text = self._filled()
+        text = re.sub(
+            r"^- \*\*How this loop serves the core:\*\*.*$",
+            "- **How this loop serves the core:** (explain the core link)",
+            text,
+            count=1,
+            flags=re.M,
+        )
+        self.assertIn("How this loop serves the core (§1)", loops.seed_missing_fields(text))
+
+    def test_core_link_angle_bracket_tokens_count_empty(self):
+        for value in ("<core link>", "<part one> <part two>"):
+            with self.subTest(value=value):
+                text = self._fill_scalar_fields(self._template(), core_link=value)
+                text = self._set_reference(
+                    text,
+                    1,
+                    "docs/example.md — *why:* tells the scanner which constraints matter",
+                )
+                self.assertIn("How this loop serves the core (§1)", loops.seed_missing_fields(text))
+
+    def test_reference_target_without_why_is_decoration(self):
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(text, 2, "docs/example.md")
+        missing = loops.seed_missing_fields(text)
+        self.assertIn(
+            "References (§4): Reference 2 has a target but no why — "
+            "a reference without its why is decoration",
+            missing,
+        )
+        # The decoration error does not satisfy the at-least-one requirement.
+        self.assertIn(self.NO_REFERENCE_ERROR, missing)
+
+    def test_reference_with_target_and_why_passes(self):
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(
+            text,
+            1,
+            "docs/example.md — *why:* tells the scanner which constraints matter",
+        )
+        self.assertEqual(loops.seed_missing_fields(text), [])
+
+    def test_markdown_closing_asterisk_is_not_a_rationale(self):
+        # In the template's '*why:*' spelling, the closing '*' follows the
+        # colon. It is part of the marker, so its presence must not make an
+        # otherwise empty rationale look filled.
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(text, 1, "docs/example.md — *why:*")
+        missing = loops.seed_missing_fields(text)
+        self.assertTrue(any("Reference 1 has a target but no why" in e for e in missing), missing)
+
+    def test_why_marker_is_lenient_and_case_insensitive(self):
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(text, 1, "docs/example.md — WHY: scanner context")
+        self.assertEqual(loops.seed_missing_fields(text), [])
+
+    def test_parenthetical_rationale_counts_empty(self):
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(text, 1, "docs/example.md — *why:* (say why)")
+        missing = loops.seed_missing_fields(text)
+        self.assertTrue(any("Reference 1 has a target but no why" in e for e in missing), missing)
+
+    def test_none_alone_needs_a_reason(self):
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(text, 1, "None")
+        missing = loops.seed_missing_fields(text)
+        self.assertIn(self.NONE_REASON_ERROR, missing)
+        self.assertIn(self.NO_REFERENCE_ERROR, missing)
+        self.assertFalse(any("decoration" in e for e in missing), missing)
+
+    def test_none_with_reason_satisfies_references(self):
+        for value in (
+            "None — greenfield loop",
+            "none - greenfield loop",
+            "NONE: greenfield loop",
+            "None, greenfield loop",
+        ):
+            with self.subTest(value=value):
+                text = self._fill_scalar_fields(self._template())
+                text = self._set_reference(text, 1, value)
+                self.assertEqual(loops.seed_missing_fields(text), [])
+
+    def test_valid_none_does_not_hide_decoration_on_other_references(self):
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(text, 1, "None — greenfield loop")
+        text = self._set_reference(text, 2, "docs/example.md")
+        missing = loops.seed_missing_fields(text)
+        self.assertTrue(any("Reference 2 has a target but no why" in e for e in missing), missing)
+        self.assertNotIn(self.NO_REFERENCE_ERROR, missing)
+
+    def test_target_empty_with_why_filled_counts_as_unfilled(self):
+        text = self._fill_scalar_fields(self._template())
+        text = self._set_reference(text, 1, "— *why:* rationale without a target")
+        missing = loops.seed_missing_fields(text)
+        self.assertIn(self.NO_REFERENCE_ERROR, missing)
+        self.assertFalse(any("decoration" in e for e in missing), missing)
+
+    def test_reference_line_may_be_deleted_when_another_reference_is_valid(self):
+        text = self._filled()
+        text = re.sub(r"^- \*\*Reference 2:\*\*.*\n?", "", text, count=1, flags=re.M)
         self.assertEqual(loops.seed_missing_fields(text), [])
 
 

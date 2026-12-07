@@ -440,21 +440,40 @@ class TestGuards(LoopsTestCase):
 
     # --- seed required fields ------------------------------------------------------------
 
+    def test_seed_core_gate_precedes_seed_field_validation(self):
+        # Even a completely filled seed cannot start a loop while the project
+        # core is absent: the core interview is phase A and comes first.
+        self.fill_seed()
+        (self.target / ".loops" / "core.json").unlink()
+        (self.target / ".loops" / "core.md").unlink()
+        r = self.run_cmd("seed")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("seed: the project core is missing or invalid", r.stderr)
+        self.assertIn("core.json: missing", r.stderr)
+        self.assertIn("core.md: missing", r.stderr)
+        self.assertNotIn("required fields are empty or missing", r.stderr)
+
     def test_seed_missing_fields_refused(self):
         # artifact differs from template (so the template guard passes) but the
-        # required fields are still empty
+        # required fields are still empty. The core itself is valid so the seed
+        # field validation (not the core gate) is what refuses the transition.
+        self.write_valid_core()
         text = self._seeded_template("00_seed.md") + "\n" + self._marker() + "\n"
         self.write_artifact("00_seed.md", text)
         r = self.run_cmd("seed")
         self.assertEqual(r.returncode, 1)
         self.assertIn("required fields", r.stderr.lower())
         # the error cites the CURRENT section numbers of the redesigned seed
-        # template (problem §2, audience §3, success §7 — not the pre-renumbering ones)
+        # template (core link §1, problem §2, audience §3, references §4,
+        # success §7 — not the pre-renumbering ones)
+        self.assertIn("How this loop serves the core (§1)", r.stderr)
         self.assertIn("Core Problem / Goal (§2)", r.stderr)
         self.assertIn("Primary User (§3)", r.stderr)
+        self.assertIn("References (§4): no references with their why", r.stderr)
         self.assertIn("Observable Outcome (§7)", r.stderr)
-        self.assertNotIn("(§1)", r.stderr)
-        self.assertNotIn("(§6)", r.stderr)
+        self.assertNotIn("Core Problem / Goal (§1)", r.stderr)
+        self.assertNotIn("Primary User (§2)", r.stderr)
+        self.assertNotIn("Observable Outcome (§6)", r.stderr)
 
     # --- rework routing --------------------------------------------------------------------
 

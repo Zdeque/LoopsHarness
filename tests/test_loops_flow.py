@@ -1,10 +1,12 @@
 """LOOPS harness unittest suite.
 
-Uses only unittest, tempfile, subprocess, json, os, sys, pathlib, shutil.
+Uses only Python standard-library modules; subprocesses drive the installed harness.
 """
 
+import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -16,6 +18,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_PY = REPO_ROOT / "install.py"
 CORE_LOOPS = REPO_ROOT / "loops_harness" / "payload" / "core" / "loops.py"
+
+_spec = importlib.util.spec_from_file_location("loops_core_for_tests", CORE_LOOPS)
+loops_core = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(loops_core)
 
 ARTIFACT_FILES = [
     "00_seed.md", "01_sinais.md", "02_prototype_log.md", "03_intent.md",
@@ -137,11 +143,56 @@ class LoopsTestCase(unittest.TestCase):
         self._fill_counter += 1
         return f"<!-- filled by test worker #{self._fill_counter} -->"
 
+    def write_valid_core(self):
+        """Write a complete core.json, render core.md, and verify the pair.
+
+        The core is a precondition for every seed command. Tests use the real
+        `core --render-md` path rather than hand-writing core.md so the pair
+        is guaranteed to satisfy the deterministic-drift check.
+        """
+        data = {
+            "project": "LOOPS harness test project",
+            "written_at": "",
+            "approved_by": "",
+            "last_revised": "",
+            "about": "A test project exercising deterministic loop orchestration.",
+            "solves": "It keeps test loops small, inspectable, and tied to human approval.",
+            "innermost_core": "Human-steered loops with deterministic gates and isolated workers.",
+            "inspirations": [
+                {
+                    "name": "Unix pipelines",
+                    "what": "Small tools composed through explicit inputs and outputs.",
+                    "why": "They show that narrow contracts keep automation inspectable.",
+                    "take": "Prefer deterministic handoffs and plain-text artifacts.",
+                    "leave": "Do not copy shell-specific implementation details.",
+                }
+            ],
+            "anti_inspirations": [
+                {
+                    "refuses": "Autonomous agents making human direction decisions",
+                    "because": "Direction belongs to the human; the machine only enforces the process.",
+                }
+            ],
+        }
+        core_json = self.target / ".loops" / "core.json"
+        core_json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        self.must("core", "--render-md", "--approved-by", "Test Human")
+        self.must("core", "--check")
+
     def fill_seed(self):
+        # Every seed command is core-gated; make that precondition explicit in
+        # the harness instead of weakening the enforcement.
+        self.write_valid_core()
         text = self._seeded_template("00_seed.md")
-        # Fill the C4 required fields so `seed` doesn't refuse.
-        # Use direct text replacement since these are bullet-list fields,
-        # not sign-off fields that set_field can find.
+        # Fill all five C4 requirements so `seed` doesn't refuse: the core
+        # link, problem, user, references with their why, and outcome. Use
+        # direct text replacement since these are bullet-list fields, not
+        # sign-off fields that set_field can find.
+        text = text.replace(
+            "- **How this loop serves the core:** ",
+            "- **How this loop serves the core:** Cuts a small deterministic slice toward the test project's core.",
+            1,
+        )
         text = text.replace(
             "- **Core Problem / Goal:** ",
             "- **Core Problem / Goal:** Build a demo app.",
@@ -152,11 +203,20 @@ class LoopsTestCase(unittest.TestCase):
             "- **Primary User:** End user.",
             1,
         )
+        text = re.sub(
+            r"^- \*\*Reference 1:\*\*.*$",
+            "- **Reference 1:** docs/example.md — *why:* shows the scanner which constraints matter.",
+            text,
+            count=1,
+            flags=re.M,
+        )
         text = text.replace(
             "- **Observable Outcome:**",
             "- **Observable Outcome:** App ships and runs.",
             1,
         )
+        problems = loops_core.seed_missing_fields(text)
+        self.assertEqual(problems, [], f"test harness seed fill must be non-vacuous: {problems}")
         text = text + "\n" + self._marker() + "\n"
         self.write_artifact("00_seed.md", text)
 
@@ -645,9 +705,27 @@ class TestLoopsFlow(LoopsTestCase):
                     self.assertIn("{approver}", o["command"], f"{stage_name}: command lacks approver placeholder")
             return payload
 
-        # SEED
+        # SEED, phase A: a fresh install has no valid core, so the machine
+        # asks for the core interview before even mentioning 00_seed.md.
         r = self.run_cmd("next", "--json")
-        check_json(r, "SEED")
+        payload = check_json(r, "SEED/CORE_INTERVIEW")
+        self.assertEqual(payload["question"]["phase"], "CORE_INTERVIEW")
+        self.assertEqual(payload["artifacts"], [".loops/core.md", ".loops/core.json"])
+        self.assertTrue(payload["question"]["missing_core_fields"])
+
+        # SEED, phase B: once the core validates, the same stage asks the seed
+        # interview question and reports the seed's own missing fields.
+        self.write_valid_core()
+        r = self.run_cmd("next", "--json")
+        payload = check_json(r, "SEED/SEED_INTERVIEW")
+        self.assertEqual(payload["question"]["phase"], "SEED_INTERVIEW")
+        self.assertEqual(payload["artifacts"], [".loops/artifacts/00_seed.md"])
+        self.assertIn("How this loop serves the core (§1)", payload["question"]["missing_fields"])
+        self.assertTrue(
+            any(e.startswith("References (§4):") for e in payload["question"]["missing_fields"]),
+            payload["question"]["missing_fields"],
+        )
+
         # CHOOSE_SCOPE
         self.fill_seed()
         self.must("seed")
@@ -691,6 +769,21 @@ class TestLoopsFlow(LoopsTestCase):
         self.must("advance")
         r = self.run_cmd("next", "--json")
         check_json(r, "CLOSE_LOOP")
+
+    def test_next_json_malformed_core_stays_core_interview(self):
+        # A malformed core.json must never traceback `next --json`; the machine
+        # reports Phase A with the parse error as orchestrator-actionable data.
+        (self.target / ".loops" / "core.json").write_text("{ not json\n", encoding="utf-8")
+        r = self.run_cmd("next", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["directive"], "WAIT_HUMAN")
+        self.assertEqual(payload["question"]["phase"], "CORE_INTERVIEW")
+        self.assertTrue(
+            any("invalid JSON" in e for e in payload["question"]["missing_core_fields"]),
+            payload["question"]["missing_core_fields"],
+        )
 
     def test_next_json_dispatch(self):
         # SCAN: DISPATCH_WORKER with role and profile

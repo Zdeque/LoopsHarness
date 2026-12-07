@@ -239,18 +239,35 @@ class TestTemplateCoherence(unittest.TestCase):
     def test_seed_required_fields_live_in_validated_sections(self):
         """seed_missing_fields cites section numbers in its error displays; those
         numbers must be where the labels actually live in the template."""
-        expected = {"Core Problem / Goal": 2, "Primary User": 3, "Observable Outcome": 7}
+        expected = {
+            "How this loop serves the core": 1,
+            "Core Problem / Goal": 2,
+            "Primary User": 3,
+            "Observable Outcome": 7,
+        }
         for label, sec in expected.items():
             actual = self._seed_section_of(label)
             self.assertEqual(actual, sec,
                              f"'{label}' lives in section {actual}, validation cites section {sec}")
+        # The §4 requirement is enforced through Reference N lines rather than
+        # one scalar label; pin where those lines live as well.
+        self.assertEqual(self._seed_section_of("Reference 1"), 4)
 
     def test_seed_validation_messages_cite_real_sections(self):
         text = (TEMPLATES / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
         missing = loops.seed_missing_fields(text)
         self.assertTrue(missing, "pristine seed must report missing fields")
         for entry in missing:
-            m = re.search(r"^(.*?) \(§(\d+)\)$", entry)
+            # Scalar displays end exactly in '(§N)'; reference diagnostics use
+            # 'References (§4): <details>' because one section can produce
+            # several distinct errors.
+            if entry.startswith("References ("):
+                m = re.match(r"^References \(§(\d+)\):", entry)
+                self.assertIsNotNone(m, f"unparseable reference display: {entry!r}")
+                self.assertEqual(int(m.group(1)), 4,
+                                 f"reference diagnostic cites wrong section: {entry!r}")
+                continue
+            m = re.fullmatch(r"(.*?) \(§(\d+)\)", entry)
             self.assertIsNotNone(m, f"unparseable missing-field display: {entry!r}")
             label, sec = m.group(1), int(m.group(2))
             self.assertEqual(self._seed_section_of(label), sec,
