@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PLUGIN = REPO_ROOT / "loops_harness" / "payload" / "plugins" / "web_visual.py"
+PLUGIN = REPO_ROOT / "prumo" / "payload" / "plugins" / "web_visual.py"
 
 FAKE_PLAYWRIGHT = textwrap.dedent('''
     """Fake playwright package for testing web_visual.py without a browser.

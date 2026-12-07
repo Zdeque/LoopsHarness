@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Prumo per-project configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["project_name", "max_retries", "gates", "plugins", "worker_constraints"],
+  "properties": {
+    "project_name": {
+      "type": "string",
+      "description": "Human-readable name of the target project this Prumo workspace is installed into."
+    },
+    "max_retries": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of consecutive GATE/REVIEW failures tolerated before the circuit breaker trips. The breaker trips on the (max_retries + 1)th failure."
+    },
+    "gate_timeout_sec": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Default per-command timeout in seconds for gates and plugins. An individual gate/plugin may override this with its own timeout_sec."
+    },
+    "scope_check": {
+      "type": "boolean",
+      "description": "When true, gate enforces that each bolt only touches the files listed in 04_spec.md Section 4. Requires a git repository with at least one commit."
+    },
+    "approvers": {
+      "type": "array",
+      "description": "Optional allowlist of approver names. When non-empty, --approved-by must name one of these (case-insensitive, stripped).",
+      "items": { "type": "string" }
+    },
+    "gates": {
+      "type": "array",
+      "description": "Ordered list of deterministic shell commands run by `prumo.py gate`. Execution stops at the first non-zero exit code. A blank cmd marks the gate as not configured (gate exits 4).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "cmd"],
+        "properties": {
+          "name": { "type": "string" },
+          "cmd": { "type": "string" },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Per-gate timeout in seconds, overriding gate_timeout_sec."
+          }
+        }
+      }
+    },
+    "plugins": {
+      "type": "array",
+      "description": "Optional plugins run after every gate passes. Disabled plugins are skipped. An enabled plugin with a blank cmd marks the gate as not configured (gate exits 4).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "enabled", "cmd"],
+        "properties": {
+          "name": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "cmd": { "type": "string" },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Per-plugin timeout in seconds, overriding gate_timeout_sec."
+          }
+        }
+      }
+    },
+    "worker_constraints": {
+      "type": "array",
+      "description": "Free-text constraints appended to every dispatched worker prompt.",
+      "items": { "type": "string" }
+    },
+    "worker_runner": {
+      "type": "string",
+      "description": "Optional headless worker execution, off by default. The default \"subagent\" means nothing changes: the orchestrator dispatches a sub-session for each worker stage. Any other value is a command template containing the {prompt_file} placeholder, which `prumo.py run-worker` runs as the worker instead (e.g. \"claude -p {prompt_file}\"). The template is split into arguments (no shell) and run with PRUMO_MODE=worker and PRUMO_WORKER_STAGE set; the prompt is written to .prumo/.tmp/worker_prompt_<stage>.md and deleted afterwards. On exit 0 the machine advances; any failure (non-zero exit, timeout, start error) leaves the state untouched."
+    }
+  }
+}

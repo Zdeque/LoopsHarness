@@ -15,11 +15,11 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CORE_LOOPS = REPO_ROOT / "loops_harness" / "payload" / "core" / "loops.py"
+CORE_PY = REPO_ROOT / "prumo" / "payload" / "core" / "prumo.py"
 
-spec = importlib.util.spec_from_file_location("loops_core_for_core_tests", CORE_LOOPS)
-loops = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(loops)
+spec = importlib.util.spec_from_file_location("prumo_core_for_core_tests", CORE_PY)
+prumo_core = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prumo_core)
 
 
 def valid_core_data():
@@ -29,9 +29,9 @@ def valid_core_data():
         "written_at": "2026-01-01",
         "approved_by": "Ana",
         "last_revised": "2026-01-01",
-        "about": "A test project exercising deterministic loops.",
-        "solves": "It keeps test loops small and tied to human approval.",
-        "innermost_core": "Human-steered loops with deterministic gates.",
+        "about": "A test project exercising deterministic prumo_core.",
+        "solves": "It keeps test prumo_core small and tied to human approval.",
+        "innermost_core": "Human-steered prumo_core with deterministic gates.",
         "inspirations": [
             {
                 "name": "Unix pipelines",
@@ -51,11 +51,11 @@ def valid_core_data():
 
 
 class CoreWorkspaceCase(unittest.TestCase):
-    """A bare .loops/ workspace with a writable core.json/core.md pair."""
+    """A bare .prumo/ workspace with a writable core.json/core.md pair."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.ws = loops.Workspace(str(Path(self.tmp.name) / "repo" / ".loops"))
+        self.ws = prumo_core.Workspace(str(Path(self.tmp.name) / "repo" / ".prumo"))
         self.ws.workspace.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
@@ -75,7 +75,7 @@ class CoreWorkspaceCase(unittest.TestCase):
         """Write a *renderable* pair (render_core_md requires every key)."""
         data = data if data is not None else valid_core_data()
         self.write_json(data)
-        self.write_md(loops.render_core_md(data))
+        self.write_md(prumo_core.render_core_md(data))
         return data
 
     def write_json_with_md(self, data, md="placeholder render\n"):
@@ -91,7 +91,7 @@ class CoreWorkspaceCase(unittest.TestCase):
         return data
 
     def errors_of(self):
-        ok, errors = loops.validate_core(self.ws)
+        ok, errors = prumo_core.validate_core(self.ws)
         return ok, errors
 
     def assert_invalid(self, needle):
@@ -118,14 +118,14 @@ class TestValidateCoreValid(CoreWorkspaceCase):
     def test_shipped_template_is_the_blank_interview_form(self):
         """The template core.json is the blank interview form: renderable, and
         invalid until the human's answers fill it (it lists every field)."""
-        tpl = (REPO_ROOT / "loops_harness" / "payload" / "templates" / "core.json")
+        tpl = (REPO_ROOT / "prumo" / "payload" / "templates" / "core.json")
         data = json.loads(tpl.read_text(encoding="utf-8"))
-        self.assertEqual(set(data), {k for k, _ in loops.CORE_REQUIRED_STRINGS}
+        self.assertEqual(set(data), {k for k, _ in prumo_core.CORE_REQUIRED_STRINGS}
                          | {"inspirations", "anti_inspirations"})
-        self.write_json_with_md(data, loops.render_core_md(data))
+        self.write_json_with_md(data, prumo_core.render_core_md(data))
         ok, errors = self.errors_of()
         self.assertFalse(ok, "the blank form must not validate as a finished core")
-        for key, _guidance in loops.CORE_REQUIRED_STRINGS:
+        for key, _guidance in prumo_core.CORE_REQUIRED_STRINGS:
             self.assertTrue(any(f"core.json: {key} is empty" in e for e in errors), errors)
 
     def test_extra_keys_are_ignored(self):
@@ -147,7 +147,7 @@ class TestValidateCoreValid(CoreWorkspaceCase):
             with self.subTest(shape=shape):
                 self.write_json(shape)
                 self.write_md("irrelevant\n")
-                ok, errors = loops.validate_core(self.ws)
+                ok, errors = prumo_core.validate_core(self.ws)
                 self.assertFalse(ok)
                 self.assertTrue(errors)
 
@@ -158,13 +158,13 @@ class TestValidateCoreMissingFiles(CoreWorkspaceCase):
     def test_both_files_missing(self):
         errors = self.assert_invalid("core.json: missing")
         self.assertTrue(any(e.startswith("core.md: missing") for e in errors), errors)
-        self.assertIn(loops.CORE_RENDER_FIX, " ".join(errors),
+        self.assertIn(prumo_core.CORE_RENDER_FIX, " ".join(errors),
                       "a missing core.md must name the render command that fixes it")
 
     def test_missing_core_md_only(self):
         self.write_json(valid_core_data())
         errors = self.assert_invalid("core.md: missing")
-        self.assertTrue(any(loops.CORE_RENDER_FIX in e for e in errors), errors)
+        self.assertTrue(any(prumo_core.CORE_RENDER_FIX in e for e in errors), errors)
 
     def test_missing_core_json_only(self):
         self.write_md("hand written\n")
@@ -185,7 +185,7 @@ class TestValidateCoreRequiredStrings(CoreWorkspaceCase):
     """Each required scalar: missing, empty, placeholder, wrong type."""
 
     def test_each_required_string_reported_when_missing(self):
-        for key, _guidance in loops.CORE_REQUIRED_STRINGS:
+        for key, _guidance in prumo_core.CORE_REQUIRED_STRINGS:
             with self.subTest(key=key):
                 data = valid_core_data()
                 del data[key]
@@ -193,7 +193,7 @@ class TestValidateCoreRequiredStrings(CoreWorkspaceCase):
                 self.assert_invalid(f"core.json: {key} is missing")
 
     def test_each_required_string_reported_when_empty(self):
-        for key, _guidance in loops.CORE_REQUIRED_STRINGS:
+        for key, _guidance in prumo_core.CORE_REQUIRED_STRINGS:
             with self.subTest(key=key):
                 data = valid_core_data()
                 data[key] = "   "
@@ -201,7 +201,7 @@ class TestValidateCoreRequiredStrings(CoreWorkspaceCase):
                 self.assert_invalid(f"core.json: {key} is empty")
 
     def test_each_required_string_reported_when_a_placeholder(self):
-        for key, _guidance in loops.CORE_REQUIRED_STRINGS:
+        for key, _guidance in prumo_core.CORE_REQUIRED_STRINGS:
             with self.subTest(key=key):
                 data = valid_core_data()
                 data[key] = "<the project name>"
@@ -220,7 +220,7 @@ class TestValidateCoreRequiredStrings(CoreWorkspaceCase):
         self.assert_invalid("core.json: about is an unresolved placeholder")
 
     def test_each_required_string_reported_when_not_a_string(self):
-        for key, _guidance in loops.CORE_REQUIRED_STRINGS:
+        for key, _guidance in prumo_core.CORE_REQUIRED_STRINGS:
             for bad in (42, ["a"], {"x": 1}, None, True):
                 with self.subTest(key=key, bad=bad):
                     data = valid_core_data()
@@ -257,7 +257,7 @@ class TestValidateCoreInspirations(CoreWorkspaceCase):
         self.assert_invalid("core.json: inspirations[0] must be an object")
 
     def test_each_inspiration_field_required(self):
-        for key, _guidance in loops.CORE_INSPIRATION_FIELDS:
+        for key, _guidance in prumo_core.CORE_INSPIRATION_FIELDS:
             with self.subTest(key=key):
                 data = valid_core_data()
                 del data["inspirations"][0][key]
@@ -308,7 +308,7 @@ class TestValidateCoreAntiInspirations(CoreWorkspaceCase):
         self.assert_invalid("core.json: anti_inspirations[0] must be an object")
 
     def test_each_anti_inspiration_field_required(self):
-        for key, _guidance in loops.CORE_ANTI_FIELDS:
+        for key, _guidance in prumo_core.CORE_ANTI_FIELDS:
             with self.subTest(key=key):
                 data = valid_core_data()
                 del data["anti_inspirations"][0][key]
@@ -355,20 +355,20 @@ class TestValidateCoreDrift(CoreWorkspaceCase):
 
     def test_hand_edited_core_md_is_drift(self):
         data = self.write_valid_pair()
-        self.write_md(loops.render_core_md(data) + "\nhand edit\n")
+        self.write_md(prumo_core.render_core_md(data) + "\nhand edit\n")
         errors = self.assert_invalid("core.md: differs from the deterministic render")
-        self.assertTrue(any(loops.CORE_RENDER_FIX in e for e in errors), errors)
+        self.assertTrue(any(prumo_core.CORE_RENDER_FIX in e for e in errors), errors)
 
     def test_render_is_deterministic(self):
         data = valid_core_data()
-        first = loops.render_core_md(data)
-        self.assertEqual(first, loops.render_core_md(copy.deepcopy(data)))
+        first = prumo_core.render_core_md(data)
+        self.assertEqual(first, prumo_core.render_core_md(copy.deepcopy(data)))
         # and it does not mutate its input
         self.assertEqual(data, valid_core_data())
 
     def test_render_carries_every_core_field(self):
         data = valid_core_data()
-        md = loops.render_core_md(data)
+        md = prumo_core.render_core_md(data)
         for key in ("about", "solves", "innermost_core"):
             self.assertIn(data[key], md, f"the render omits {key}")
         insp = data["inspirations"][0]
@@ -390,7 +390,7 @@ class TestValidateCoreDrift(CoreWorkspaceCase):
 
     def test_whitespace_only_difference_is_still_drift(self):
         data = self.write_valid_pair()
-        self.write_md(loops.render_core_md(data) + " ")
+        self.write_md(prumo_core.render_core_md(data) + " ")
         self.assert_invalid("core.md: differs from the deterministic render")
 
 
@@ -398,7 +398,7 @@ class TestNorthStarBlock(CoreWorkspaceCase):
     """build_north_star_block: the core, rendered as injected worker context."""
 
     def seed_text(self):
-        return (REPO_ROOT / "loops_harness" / "payload" / "templates"
+        return (REPO_ROOT / "prumo" / "payload" / "templates"
                 / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
 
     def write_seed(self, text=None):
@@ -407,33 +407,33 @@ class TestNorthStarBlock(CoreWorkspaceCase):
 
     def test_empty_when_core_missing(self):
         self.write_seed()
-        self.assertEqual(loops.build_north_star_block(self.ws), "")
+        self.assertEqual(prumo_core.build_north_star_block(self.ws), "")
 
     def test_empty_when_core_malformed(self):
         self.write_raw("{ not json")
         self.write_md("x")
         self.write_seed()
-        self.assertEqual(loops.build_north_star_block(self.ws), "")
+        self.assertEqual(prumo_core.build_north_star_block(self.ws), "")
 
     def test_empty_when_core_has_drifted(self):
         data = self.write_valid_pair()
-        self.write_md(loops.render_core_md(data) + "\nhand edit\n")
+        self.write_md(prumo_core.render_core_md(data) + "\nhand edit\n")
         self.write_seed()
-        self.assertEqual(loops.build_north_star_block(self.ws), "")
+        self.assertEqual(prumo_core.build_north_star_block(self.ws), "")
 
     def test_empty_when_an_inspiration_has_no_why(self):
         data = valid_core_data()
         data["inspirations"][0]["why"] = ""
         self.write_json_with_md(data)
         self.write_seed()
-        self.assertEqual(loops.build_north_star_block(self.ws), "",
+        self.assertEqual(prumo_core.build_north_star_block(self.ws), "",
                          "a core that fails validation must inject nothing")
 
     def test_block_carries_the_core_and_its_references(self):
         data = self.write_valid_pair()
         self.write_seed()
-        block = loops.build_north_star_block(self.ws)
-        self.assertTrue(block.startswith(loops.NORTH_STAR_HEADER + "\n"), block[:120])
+        block = prumo_core.build_north_star_block(self.ws)
+        self.assertTrue(block.startswith(prumo_core.NORTH_STAR_HEADER + "\n"), block[:120])
         for key in ("about", "solves", "innermost_core"):
             self.assertIn(data[key], block, f"the block omits {key}")
         insp = data["inspirations"][0]
@@ -460,7 +460,7 @@ class TestNorthStarBlock(CoreWorkspaceCase):
             "- **Reference 1:** docs/x.md — *why:* pins the contract shape",
         )
         self.write_seed(text)
-        block = loops.build_north_star_block(self.ws)
+        block = prumo_core.build_north_star_block(self.ws)
         self.assertIn("**This loop's goal:** Ship the slice.", block)
         self.assertIn("**How this loop serves the core:** Cuts a slice.", block)
         self.assertIn("**Expected observable outcome:** It runs.", block)
@@ -470,7 +470,7 @@ class TestNorthStarBlock(CoreWorkspaceCase):
     def test_block_omits_empty_seed_lines_instead_of_printing_empty_labels(self):
         self.write_valid_pair()
         self.write_seed()  # the pristine template: every seed field is empty
-        block = loops.build_north_star_block(self.ws)
+        block = prumo_core.build_north_star_block(self.ws)
         self.assertNotIn("**This loop's goal:**", block)
         self.assertNotIn("**How this loop serves the core:**", block)
         self.assertNotIn("**Expected observable outcome:**", block)
@@ -483,12 +483,12 @@ class TestNorthStarBlock(CoreWorkspaceCase):
                             "- **Core Problem / Goal:** (what pain?)", 1)
         self.write_seed(text)
         self.assertNotIn("**This loop's goal:**",
-                         loops.build_north_star_block(self.ws))
+                         prumo_core.build_north_star_block(self.ws))
 
     def test_block_without_a_seed_file_still_renders_the_core(self):
         data = self.write_valid_pair()
         self.assertFalse(self.ws.artifact("00_seed.md").exists())
-        block = loops.build_north_star_block(self.ws)
+        block = prumo_core.build_north_star_block(self.ws)
         self.assertIn(data["about"], block)
         self.assertNotIn("**This loop's goal:**", block)
 
@@ -501,21 +501,21 @@ class TestNorthStarBlock(CoreWorkspaceCase):
         )
         self.write_seed(text)
         self.assertIn("- None — greenfield loop",
-                      loops.build_north_star_block(self.ws))
+                      prumo_core.build_north_star_block(self.ws))
 
     def test_block_is_deterministic(self):
         self.write_valid_pair()
         self.write_seed()
-        self.assertEqual(loops.build_north_star_block(self.ws),
-                         loops.build_north_star_block(self.ws))
+        self.assertEqual(prumo_core.build_north_star_block(self.ws),
+                         prumo_core.build_north_star_block(self.ws))
 
     def test_block_never_names_the_core_files_as_inputs(self):
         """The block is injected text; it must not read as a file-access grant."""
         self.write_valid_pair()
         self.write_seed()
-        block = loops.build_north_star_block(self.ws)
-        self.assertNotIn(".loops/core.md", block)
-        self.assertNotIn(".loops/core.json", block)
+        block = prumo_core.build_north_star_block(self.ws)
+        self.assertNotIn(".prumo/core.md", block)
+        self.assertNotIn(".prumo/core.json", block)
 
 
 class TestBuildNorthStarReachesEveryWorkerPrompt(unittest.TestCase):
@@ -523,26 +523,26 @@ class TestBuildNorthStarReachesEveryWorkerPrompt(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.ws = loops.Workspace(str(Path(self.tmp.name) / "repo" / ".loops"))
+        self.ws = prumo_core.Workspace(str(Path(self.tmp.name) / "repo" / ".prumo"))
         self.ws.workspace.mkdir(parents=True, exist_ok=True)
         self.ws.artifacts_dir.mkdir(parents=True, exist_ok=True)
         data = valid_core_data()
         self.ws.core_json_path.write_text(json.dumps(data), encoding="utf-8")
-        self.ws.core_md_path.write_text(loops.render_core_md(data), encoding="utf-8")
+        self.ws.core_md_path.write_text(prumo_core.render_core_md(data), encoding="utf-8")
         self.data = data
-        self.state = dict(loops.DEFAULT_STATE)
-        self.cfg = copy.deepcopy(loops.DEFAULT_CONFIG)
+        self.state = dict(prumo_core.DEFAULT_STATE)
+        self.cfg = copy.deepcopy(prumo_core.DEFAULT_CONFIG)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def test_every_stage_prompt_opens_with_the_block(self):
-        for stage in sorted(loops.WORKER_STAGES):
+        for stage in sorted(prumo_core.WORKER_STAGES):
             with self.subTest(stage=stage):
-                prompt = loops.dispatch_prompt(stage, self.state, self.cfg, self.ws)
+                prompt = prumo_core.dispatch_prompt(stage, self.state, self.cfg, self.ws)
                 self.assertTrue(
                     prompt.startswith(
-                        f"DISPATCH_WORKER [{stage}]\n\n{loops.NORTH_STAR_HEADER}\n"),
+                        f"DISPATCH_WORKER [{stage}]\n\n{prumo_core.NORTH_STAR_HEADER}\n"),
                     f"{stage}: {prompt[:160]!r}",
                 )
                 self.assertIn(self.data["about"], prompt)
@@ -551,10 +551,10 @@ class TestBuildNorthStarReachesEveryWorkerPrompt(unittest.TestCase):
     def test_every_stage_prompt_without_a_core_has_no_block(self):
         self.ws.core_json_path.unlink()
         self.ws.core_md_path.unlink()
-        for stage in sorted(loops.WORKER_STAGES):
+        for stage in sorted(prumo_core.WORKER_STAGES):
             with self.subTest(stage=stage):
-                prompt = loops.dispatch_prompt(stage, self.state, self.cfg, self.ws)
-                self.assertNotIn(loops.NORTH_STAR_HEADER, prompt)
+                prompt = prumo_core.dispatch_prompt(stage, self.state, self.cfg, self.ws)
+                self.assertNotIn(prumo_core.NORTH_STAR_HEADER, prompt)
                 self.assertTrue(prompt.startswith(f"DISPATCH_WORKER [{stage}]\n\nRole: "),
                                 f"{stage}: {prompt[:120]!r}")
 

@@ -20,8 +20,8 @@ import subprocess
 import sys
 import unittest
 
-from tests.test_loops_flow import (
-    LoopsTestCase,
+from tests.test_prumo_flow import (
+    PrumoTestCase,
     load_state,
     write_state_polled,
 )
@@ -29,7 +29,7 @@ from tests.test_loops_flow import (
 SPEC = "04_spec.md"
 
 
-class AmendSpecTestCase(LoopsTestCase):
+class AmendSpecTestCase(PrumoTestCase):
     """Shared helpers: a frozen spec at BUILD, and a legitimate contract edit."""
 
     def split_chained(self, r, label):
@@ -47,7 +47,7 @@ class AmendSpecTestCase(LoopsTestCase):
         return state
 
     def spec_path(self):
-        return self.target / ".loops" / "artifacts" / SPEC
+        return self.target / ".prumo" / "artifacts" / SPEC
 
     def spec_text(self):
         return self.spec_path().read_text(encoding="utf-8")
@@ -69,7 +69,7 @@ class AmendSpecTestCase(LoopsTestCase):
         return text[text.index("## 6."):]
 
     def audit_lines(self):
-        return (self.target / ".loops" / "audit.log").read_text(encoding="utf-8").splitlines()
+        return (self.target / ".prumo" / "audit.log").read_text(encoding="utf-8").splitlines()
 
     def assert_nothing_written(self, old_hash, old_spec_text, label):
         """A refused amendment leaves state, spec and audit exactly as they were."""
@@ -169,7 +169,7 @@ class TestAmendSpecHappyPath(AmendSpecTestCase):
 
     def test_amend_clears_stale_human_feedback(self):
         self.goto_frozen_build()
-        fb = self.target / ".loops" / "artifacts" / "human_feedback.md"
+        fb = self.target / ".prumo" / "artifacts" / "human_feedback.md"
         fb.write_text("build it the old way\n", encoding="utf-8")
         self.amend_bolt1_files()
         self.must("amend-spec", "--reason", "contract moved", "--approved-by", "Ana")
@@ -247,10 +247,10 @@ class TestAmendSpecRefusals(AmendSpecTestCase):
         self.amend_bolt1_files()
         edited = self.spec_text()
         env = dict(os.environ)
-        env.pop("LOOPS_MODE", None)
-        env.pop("LOOPS_APPROVER", None)
+        env.pop("PRUMO_MODE", None)
+        env.pop("PRUMO_APPROVER", None)
         r = subprocess.run(
-            [sys.executable, str(self.loops_py), "amend-spec", "--reason", "x"],
+            [sys.executable, str(self.prumo_py), "amend-spec", "--reason", "x"],
             cwd=self.target, capture_output=True, text=True, env=env,
         )
         self.assertEqual(r.returncode, 5, r.stderr)
@@ -307,9 +307,9 @@ class TestAmendSpecRefusals(AmendSpecTestCase):
         self.amend_bolt1_files()
         edited = self.spec_text()
         r = self.run_cmd("amend-spec", "--reason", "x", "--approved-by", "Ana",
-                         env_extra={"LOOPS_MODE": "worker"})
+                         env_extra={"PRUMO_MODE": "worker"})
         self.assertEqual(r.returncode, 3)
-        self.assertIn("LOOPS_MODE=worker", r.stderr)
+        self.assertIn("PRUMO_MODE=worker", r.stderr)
         self.assert_nothing_written(old_hash, edited, "worker mode")
 
     def test_noop_amendment_is_refused(self):
@@ -359,7 +359,7 @@ class TestAmendSpecKeepsTheFreezeHonest(AmendSpecTestCase):
         r = self.run_cmd("gate")
         self.assertEqual(r.returncode, 2, "an unaudited spec edit must still trip the digest check")
         self.assertIn("SPEC_TAMPER", r.stderr)
-        last_error = (self.target / ".loops" / "artifacts" / "last_error.txt").read_text(encoding="utf-8")
+        last_error = (self.target / ".prumo" / "artifacts" / "last_error.txt").read_text(encoding="utf-8")
         self.assertIn("SPEC_TAMPER", last_error)
 
     def test_gate_accepts_the_amended_hash(self):
@@ -444,7 +444,7 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
         self.assertIn("--approved-by {approver}", opt["command"])
         self.assertIn("--reason \"{feedback}\"", opt["command"])
         self.assertIn("Amend the spec", opt["label"])
-        self.assertIn(".loops/artifacts/04_spec.md", payload["artifacts"])
+        self.assertIn(".prumo/artifacts/04_spec.md", payload["artifacts"])
 
     def test_bolt_check_next_json_offers_amend(self):
         self.goto_frozen_build()
@@ -462,7 +462,7 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
         command = opt["command"].replace("{approver}", "Ana")
         command = command.replace("{feedback}", "bolt 02 needs the helper module")
         argv = shlex.split(command)
-        self.assertEqual(argv[:3], ["python", ".loops/loops.py", "amend-spec"], argv)
+        self.assertEqual(argv[:3], ["python", ".prumo/prumo.py", "amend-spec"], argv)
         self.amend_bolt1_files()
         self.must(*argv[2:])
 
@@ -502,7 +502,7 @@ class TestAmendSpecGuard(unittest.TestCase):
         import importlib.util
         from pathlib import Path
         guard_path = (Path(__file__).resolve().parent.parent
-                      / "loops_harness" / "payload" / "core" / "hooks" / "devin_guard.py")
+                      / "prumo" / "payload" / "core" / "hooks" / "devin_guard.py")
         spec = importlib.util.spec_from_file_location("guard_for_amend_tests", guard_path)
         guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guard)
@@ -519,7 +519,7 @@ class TestAmendSpecGuard(unittest.TestCase):
         probe = Probe()
         probe.setUp()
         try:
-            cmd = ('python .loops/loops.py amend-spec --reason "needs a helper" '
+            cmd = ('python .prumo/prumo.py amend-spec --reason "needs a helper" '
                    '--approved-by Ana')
             blocked = probe.run_guard("exec-guard", probe.payload(command=cmd))
             probe.assertBlocked(blocked, "amend-spec")

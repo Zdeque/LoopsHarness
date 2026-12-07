@@ -3,8 +3,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "loops-harness"
-description = "A human-steered engineering harness for AI agents — a deterministic, zero-dependency state machine that enforces the checkpoints where a person actually decides."
+name = "prumo-ai"
+description = "Prumo — a human-steered engineering harness for AI agents: a deterministic, zero-dependency state machine that enforces the checkpoints where a person actually decides."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -30,14 +30,14 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/Zdeque/LoopsHarness"
-Issues = "https://github.com/Zdeque/LoopsHarness/issues"
+Repository = "https://github.com/Zdeque/Prumo"
+Issues = "https://github.com/Zdeque/Prumo/issues"
 
 [project.scripts]
-loops = "loops_harness.cli:main"
+prumo = "prumo.cli:main"
 
 [tool.hatch.version]
-path = "loops_harness/__init__.py"
+path = "prumo/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["loops_harness"]
+packages = ["prumo"]

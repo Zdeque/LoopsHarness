@@ -13,10 +13,10 @@ import json
 import re
 import unittest
 
-from tests.test_loops_flow import LoopsTestCase, load_state
+from tests.test_prumo_flow import PrumoTestCase, load_state
 
 
-class DoctorCase(LoopsTestCase):
+class DoctorCase(PrumoTestCase):
 
     @staticmethod
     def status_of(output, check):
@@ -37,7 +37,7 @@ class DoctorCase(LoopsTestCase):
         return self.run_cmd("doctor")
 
     def config_path(self):
-        return self.target / ".loops" / "config.json"
+        return self.target / ".prumo" / "config.json"
 
     def read_config(self):
         return json.loads(self.config_path().read_text(encoding="utf-8"))
@@ -51,19 +51,19 @@ class TestDoctorAuditChain(DoctorCase):
     def test_no_audit_log_passes(self):
         # `install` itself audits, so a fresh workspace has a chain already;
         # removing the file is the "nothing recorded yet" state.
-        (self.target / ".loops" / "audit.log").unlink()
+        (self.target / ".prumo" / "audit.log").unlink()
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "audit"), "PASS", r.stdout)
         self.assertIn("no audit log yet", r.stdout)
 
     def test_empty_audit_log_passes(self):
-        (self.target / ".loops" / "audit.log").write_text("", encoding="utf-8")
+        (self.target / ".prumo" / "audit.log").write_text("", encoding="utf-8")
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "audit"), "PASS", r.stdout)
         self.assertIn("empty audit log", r.stdout)
 
     def test_legacy_unhashed_line_warns(self):
-        (self.target / ".loops" / "audit.log").write_text(
+        (self.target / ".prumo" / "audit.log").write_text(
             "2026-01-01T00:00:00Z | TRANSITION | to=SCAN\n", encoding="utf-8")
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "audit"), "WARN", r.stdout)
@@ -82,7 +82,7 @@ class TestDoctorAuditChain(DoctorCase):
         self.fill_seed()
         self.must("next")
         self.must("seed")
-        log = self.target / ".loops" / "audit.log"
+        log = self.target / ".prumo" / "audit.log"
         text = log.read_text(encoding="utf-8")
         lines = [ln for ln in text.splitlines() if ln.strip()]
         self.assertTrue(lines, "the seed transition must have written an audit line")
@@ -99,7 +99,7 @@ class TestDoctorAuditChain(DoctorCase):
 class TestDoctorTemplates(DoctorCase):
 
     def test_missing_artifact_template_fails(self):
-        tpl = self.target / ".loops" / "templates" / "artifacts" / "03_intent.md"
+        tpl = self.target / ".prumo" / "templates" / "artifacts" / "03_intent.md"
         tpl.unlink()
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "templates"), "FAIL", r.stdout)
@@ -109,7 +109,7 @@ class TestDoctorTemplates(DoctorCase):
     def test_missing_bolt_template_fails(self):
         # two `templates:` lines are printed; the first is the artifact list,
         # so look for the FAIL specifically rather than the first match
-        (self.target / ".loops" / "templates" / "bolt_template.md").unlink()
+        (self.target / ".prumo" / "templates" / "bolt_template.md").unlink()
         r = self.doctor()
         fails = [ln for ln in r.stdout.splitlines()
                  if ln.startswith("FAIL  templates:") and "bolt_template.md" in ln]
@@ -117,7 +117,7 @@ class TestDoctorTemplates(DoctorCase):
         self.assertEqual(r.returncode, 1)
 
     def test_missing_style_guide_warns_only(self):
-        (self.target / ".loops" / "templates" / "style_guide.md").unlink()
+        (self.target / ".prumo" / "templates" / "style_guide.md").unlink()
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "style_guide"), "WARN", r.stdout)
         self.assertEqual(r.returncode, 0,
@@ -133,7 +133,7 @@ class TestDoctorSpecHash(DoctorCase):
 
     def test_tampered_spec_fails(self):
         self.goto_build()
-        spec = self.target / ".loops" / "artifacts" / "04_spec.md"
+        spec = self.target / ".prumo" / "artifacts" / "04_spec.md"
         spec.write_text(spec.read_text(encoding="utf-8") + "\nsilent edit\n",
                         encoding="utf-8")
         r = self.doctor()
@@ -143,7 +143,7 @@ class TestDoctorSpecHash(DoctorCase):
 
     def test_missing_spec_file_fails(self):
         self.goto_build()
-        (self.target / ".loops" / "artifacts" / "04_spec.md").unlink()
+        (self.target / ".prumo" / "artifacts" / "04_spec.md").unlink()
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "spec_hash"), "FAIL", r.stdout)
         self.assertIn("not found", r.stdout)
@@ -221,14 +221,14 @@ class TestDoctorSeal(DoctorCase):
     def test_sealed_copy_missing_warns(self):
         self.goto_build()
         self.must_mutate("gate")
-        sealed_dir = self.target / ".loops" / ".sealed"
+        sealed_dir = self.target / ".prumo" / ".sealed"
         (sealed_dir / "05_evidence.md").unlink()
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "seal"), "WARN", r.stdout)
         self.assertIn("sealed copy missing", r.stdout)
 
     def test_seal_that_outlived_its_review_warns(self):
-        from tests.test_loops_flow import write_state_polled
+        from tests.test_prumo_flow import write_state_polled
         self.goto_build()
         self.must_mutate("gate")
         state = load_state(self.target)
@@ -243,9 +243,9 @@ class TestDoctorCoreDetail(DoctorCase):
 
     def test_core_fail_names_the_first_problem(self):
         self.write_valid_core()
-        data = json.loads((self.target / ".loops" / "core.json").read_text(encoding="utf-8"))
+        data = json.loads((self.target / ".prumo" / "core.json").read_text(encoding="utf-8"))
         data["about"] = ""
-        (self.target / ".loops" / "core.json").write_text(
+        (self.target / ".prumo" / "core.json").write_text(
             json.dumps(data, indent=2) + "\n", encoding="utf-8")
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "core"), "FAIL", r.stdout)
@@ -265,7 +265,7 @@ class TestDoctorTotality(DoctorCase):
         for blob in ("", "not json", "[]", "null", '{"stage": 42}',
                      '{"sealed_files": "nope"}', '{"sealed_files": [1, null]}'):
             with self.subTest(blob=blob):
-                (self.target / ".loops" / "state.json").write_text(blob, encoding="utf-8")
+                (self.target / ".prumo" / "state.json").write_text(blob, encoding="utf-8")
                 r = self.run_cmd("doctor")
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertIn(r.returncode, (0, 1), r.stderr)

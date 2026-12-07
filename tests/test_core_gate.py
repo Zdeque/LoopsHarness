@@ -13,10 +13,10 @@ functions. This file covers the CLI contract around them:
 import json
 import unittest
 
-from tests.test_loops_flow import LoopsTestCase, load_state
+from tests.test_prumo_flow import PrumoTestCase, load_state
 
 
-class CoreGateCase(LoopsTestCase):
+class CoreGateCase(PrumoTestCase):
     def next_json(self):
         r = self.run_cmd("next", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -26,10 +26,10 @@ class CoreGateCase(LoopsTestCase):
         return self.run_cmd("seed")
 
     def core_json_path(self):
-        return self.target / ".loops" / "core.json"
+        return self.target / ".prumo" / "core.json"
 
     def core_md_path(self):
-        return self.target / ".loops" / "core.md"
+        return self.target / ".prumo" / "core.md"
 
     def read_core(self):
         return json.loads(self.core_json_path().read_text(encoding="utf-8"))
@@ -103,9 +103,9 @@ class TestSeedIsGatedOnTheCore(CoreGateCase):
         """Both invalid: the core error is the one reported (Phase A first)."""
         self.fill_seed()
         self.core_json_path().unlink()
-        text = (self.target / ".loops" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
+        text = (self.target / ".prumo" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
         text = text.replace("- **Primary User:** A developer.", "- **Primary User:** ", 1)
-        (self.target / ".loops" / "artifacts" / "00_seed.md").write_text(text, encoding="utf-8")
+        (self.target / ".prumo" / "artifacts" / "00_seed.md").write_text(text, encoding="utf-8")
         r = self.seed_r()
         self.assertEqual(r.returncode, 1)
         self.assertIn("core.json: missing", r.stderr)
@@ -120,7 +120,7 @@ class TestSeedPhaseTransitions(CoreGateCase):
         self.assertEqual(payload["directive"], "WAIT_HUMAN")
         q = payload["question"]
         self.assertEqual(q["phase"], "CORE_INTERVIEW")
-        self.assertEqual(payload["artifacts"], [".loops/core.md", ".loops/core.json"])
+        self.assertEqual(payload["artifacts"], [".prumo/core.md", ".prumo/core.json"])
         # every core error is reported, and the recommended option asks the human
         self.assertTrue(any(e.startswith("core.json: missing") for e in q["missing_core_fields"]),
                         q["missing_core_fields"])
@@ -137,7 +137,7 @@ class TestSeedPhaseTransitions(CoreGateCase):
         self.write_valid_core()
         q = self.next_json()["question"]
         self.assertEqual(q["phase"], "SEED_INTERVIEW")
-        self.assertEqual(self.next_json()["artifacts"], [".loops/artifacts/00_seed.md"])
+        self.assertEqual(self.next_json()["artifacts"], [".prumo/artifacts/00_seed.md"])
         self.assertNotIn("missing_core_fields", q)
         # the pristine seed template lists every requirement
         self.assertEqual(
@@ -214,12 +214,12 @@ class TestCoreRenderAndCheck(CoreGateCase):
     def test_render_refuses_in_worker_mode(self):
         self.write_valid_core()
         r = self.run_cmd("core", "--render-md", "--approved-by", "Test Human",
-                         env_extra={"LOOPS_MODE": "worker"})
+                         env_extra={"PRUMO_MODE": "worker"})
         self.assertEqual(r.returncode, 3, r.stderr)
 
     def test_check_is_allowed_in_worker_mode(self):
         self.write_valid_core()
-        r = self.run_cmd("core", "--check", env_extra={"LOOPS_MODE": "worker"})
+        r = self.run_cmd("core", "--check", env_extra={"PRUMO_MODE": "worker"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_render_refuses_an_ai_approver(self):

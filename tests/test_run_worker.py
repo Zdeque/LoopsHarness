@@ -18,8 +18,8 @@ import subprocess
 import sys
 import unittest
 
-from tests.test_loops_flow import (
-    LoopsTestCase,
+from tests.test_prumo_flow import (
+    PrumoTestCase,
     load_state,
     write_state_polled,
     NORTH_STAR_HEADER,
@@ -31,23 +31,23 @@ from tests.test_loops_flow import (
 WORKER_STAGES = ["SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"]
 
 # A fake worker: copies the prompt file to the path given as argv[2], records
-# its LOOPS_* environment beside it, then exits with argv[3] (default 0).
+# its PRUMO_* environment beside it, then exits with argv[3] (default 0).
 FAKE_WORKER = (
     "import os, pathlib, shutil, sys\n"
     "shutil.copyfile(sys.argv[1], sys.argv[2])\n"
     "pathlib.Path(sys.argv[2] + '.env').write_text(\n"
-    "    'LOOPS_MODE=%s\\nLOOPS_WORKER_STAGE=%s\\n'\n"
-    "    % (os.environ.get('LOOPS_MODE'), os.environ.get('LOOPS_WORKER_STAGE')))\n"
+    "    'PRUMO_MODE=%s\\nPRUMO_WORKER_STAGE=%s\\n'\n"
+    "    % (os.environ.get('PRUMO_MODE'), os.environ.get('PRUMO_WORKER_STAGE')))\n"
     "sys.exit(int(sys.argv[3]) if len(sys.argv) > 3 else 0)\n"
 )
 
 
-class RunWorkerCase(LoopsTestCase):
+class RunWorkerCase(PrumoTestCase):
     """Shared helpers: configure a runner, fabricate a worker stage."""
 
     def set_runner(self, template):
         """Write worker_runner into the workspace config.json."""
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         with open(cfg_path, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
         if template is None:
@@ -71,7 +71,7 @@ class RunWorkerCase(LoopsTestCase):
         return " ".join(shlex.quote(a) for a in argv)
 
     def tmp_prompts(self):
-        tmp = self.target / ".loops" / ".tmp"
+        tmp = self.target / ".prumo" / ".tmp"
         return sorted(tmp.glob("worker_prompt_*")) if tmp.exists() else []
 
     def assert_no_prompt_left(self):
@@ -81,7 +81,7 @@ class RunWorkerCase(LoopsTestCase):
         )
 
     def audit_text(self):
-        return (self.target / ".loops" / "audit.log").read_text(encoding="utf-8")
+        return (self.target / ".prumo" / "audit.log").read_text(encoding="utf-8")
 
     def goto_valid_scan(self):
         """Reach a worker stage whose output an advance accepts (SCAN)."""
@@ -93,7 +93,7 @@ class TestDefaultIsInert(RunWorkerCase):
     """With no runner configured, nothing about the payload changes."""
 
     def test_default_config_has_subagent_runner(self):
-        cfg = json.loads((self.target / ".loops" / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((self.target / ".prumo" / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg.get("worker_runner"), "subagent")
 
     def test_next_json_dispatch_payload_at_every_worker_stage(self):
@@ -105,7 +105,7 @@ class TestDefaultIsInert(RunWorkerCase):
             self.assertEqual(payload["directive"], "DISPATCH_WORKER", stage)
             self.assertNotIn("command", payload, f"{stage}: no local command may be offered")
             self.assertIn("prompt", payload, stage)
-            self.assertEqual(payload["subagent_profile"], "loops-" + payload["role"], stage)
+            self.assertEqual(payload["subagent_profile"], "prumo-" + payload["role"], stage)
             # `question` belongs to WAIT_HUMAN only: a dispatch never carries one
             self.assertNotIn("question", payload, stage)
             # exact key set of the pre-feature payload (BUILD also carries the
@@ -154,17 +154,17 @@ class TestConfiguredDirective(RunWorkerCase):
             self.set_stage(stage)
             payload = json.loads(self.must("next", "--json").stdout)
             self.assertEqual(payload["directive"], "RUN_LOCAL", stage)
-            self.assertEqual(payload["command"], f"{'python' if __import__('shutil').which('python') else 'python3'} .loops/loops.py run-worker", stage)
+            self.assertEqual(payload["command"], f"{'python' if __import__('shutil').which('python') else 'python3'} .prumo/prumo.py run-worker", stage)
             # a local command carries no prompt: it is built by run-worker
             self.assertNotIn("prompt", payload, stage)
-            self.assertEqual(payload["role"], payload["subagent_profile"][len("loops-"):], stage)
+            self.assertEqual(payload["role"], payload["subagent_profile"][len("prumo-"):], stage)
 
     def test_next_text_offers_run_worker(self):
         self.set_runner(self.fake_runner(self.target / "captured.md"))
         self.set_stage("BUILD")
         r = self.must("next")
         self.assertTrue(r.stdout.startswith("RUN_LOCAL:"), r.stdout)
-        self.assertIn("loops.py run-worker", r.stdout)
+        self.assertIn("prumo.py run-worker", r.stdout)
 
 
 class TestRunWorkerSuccess(RunWorkerCase):
@@ -212,8 +212,8 @@ class TestRunWorkerSuccess(RunWorkerCase):
         self.must("next")
         self.must("run-worker")
         env_text = (self.target / "captured.md.env").read_text(encoding="utf-8")
-        self.assertIn("LOOPS_MODE=worker", env_text)
-        self.assertIn("LOOPS_WORKER_STAGE=SCAN", env_text)
+        self.assertIn("PRUMO_MODE=worker", env_text)
+        self.assertIn("PRUMO_WORKER_STAGE=SCAN", env_text)
 
     def test_advance_validation_is_the_real_one(self):
         """A worker that exits 0 but delivers nothing must not advance."""
@@ -235,7 +235,7 @@ class TestRunWorkerSuccess(RunWorkerCase):
         r = self.must("run-worker")
         self.assertIn("run-worker [SCAN]:", r.stdout)
         # the child's environment is never echoed
-        self.assertNotIn("LOOPS_MODE=worker", r.stdout)
+        self.assertNotIn("PRUMO_MODE=worker", r.stdout)
 
 
 class TestRunWorkerFailure(RunWorkerCase):
@@ -254,7 +254,7 @@ class TestRunWorkerFailure(RunWorkerCase):
         self.assert_no_prompt_left()
         # audit + last_error record the failure
         self.assertIn("WORKER_RUN_FAIL", self.audit_text())
-        err = (self.target / ".loops" / "artifacts" / "last_error.txt").read_text(encoding="utf-8")
+        err = (self.target / ".prumo" / "artifacts" / "last_error.txt").read_text(encoding="utf-8")
         self.assertIn("WORKER_RUN_FAIL", err)
         self.assertIn("did not advance", err)
 
@@ -308,14 +308,14 @@ class TestRunWorkerFailure(RunWorkerCase):
         self.must("next")
         r = self.run_cmd("run-worker")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        err = (self.target / ".loops" / "artifacts" / "last_error.txt").read_text(encoding="utf-8")
+        err = (self.target / ".prumo" / "artifacts" / "last_error.txt").read_text(encoding="utf-8")
         self.assertIn("earlier findings", err)
         self.assertIn("WORKER_RUN_FAIL", err)
 
     # --- Session 13 A3: success clears the failure channel --------------------
 
     def last_error_path(self):
-        return self.target / ".loops" / "artifacts" / "last_error.txt"
+        return self.target / ".prumo" / "artifacts" / "last_error.txt"
 
     def test_success_clears_a_stale_last_error(self):
         """A stale failure must not ride into the next builder's prompt."""
@@ -362,7 +362,7 @@ class TestRunWorkerGuards(RunWorkerCase):
     def test_refused_in_worker_mode(self):
         self.set_runner(self.fake_runner(self.target / "captured.md"))
         self.goto_valid_scan()
-        r = self.run_cmd("run-worker", env_extra={"LOOPS_MODE": "worker"})
+        r = self.run_cmd("run-worker", env_extra={"PRUMO_MODE": "worker"})
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("anti-recursion", r.stderr)
         self.assert_no_prompt_left()
@@ -383,7 +383,7 @@ class TestRunWorkerGuards(RunWorkerCase):
         # mutating it directly the way a racing process would
         state = load_state(self.target)
         state["state_version"] = state.get("state_version", 1) + 1
-        with open(self.target / ".loops" / "state.json", "w", encoding="utf-8") as fh:
+        with open(self.target / ".prumo" / "state.json", "w", encoding="utf-8") as fh:
             json.dump(state, fh, indent=2, sort_keys=True)
         r = self.run_cmd("run-worker")
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -458,11 +458,11 @@ class TestConfigValidation(unittest.TestCase):
         import importlib.util
         from pathlib import Path
         spec = importlib.util.spec_from_file_location(
-            "loops_core_run_worker",
-            Path(__file__).resolve().parent.parent / "loops_harness" / "payload" / "core" / "loops.py",
+            "prumo_core_run_worker",
+            Path(__file__).resolve().parent.parent / "prumo" / "payload" / "core" / "prumo.py",
         )
-        self.loops = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.loops)
+        self.prumo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.prumo)
 
     def _validate(self, cfg):
         import contextlib
@@ -470,13 +470,13 @@ class TestConfigValidation(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
             try:
-                self.loops.validate_config(cfg)
+                self.prumo.validate_config(cfg)
                 return None
             except SystemExit:
                 return buf.getvalue()
 
     def _cfg(self, **over):
-        cfg = json.loads(json.dumps(self.loops.DEFAULT_CONFIG))
+        cfg = json.loads(json.dumps(self.prumo.DEFAULT_CONFIG))
         cfg.update(over)
         return cfg
 
@@ -503,14 +503,14 @@ class TestConfigValidation(unittest.TestCase):
         self.assertIsNone(self._validate(self._cfg(worker_runner="  ")))
 
     def test_runner_helpers(self):
-        self.assertFalse(self.loops.worker_runner_configured(self._cfg()))
-        self.assertFalse(self.loops.worker_runner_configured(self._cfg(worker_runner="subagent")))
-        self.assertFalse(self.loops.worker_runner_configured(self._cfg(worker_runner="")))
+        self.assertFalse(self.prumo.worker_runner_configured(self._cfg()))
+        self.assertFalse(self.prumo.worker_runner_configured(self._cfg(worker_runner="subagent")))
+        self.assertFalse(self.prumo.worker_runner_configured(self._cfg(worker_runner="")))
         self.assertTrue(
-            self.loops.worker_runner_configured(self._cfg(worker_runner="codex exec {prompt_file}"))
+            self.prumo.worker_runner_configured(self._cfg(worker_runner="codex exec {prompt_file}"))
         )
         self.assertEqual(
-            self.loops.worker_runner_template(self._cfg(worker_runner="codex exec {prompt_file}")),
+            self.prumo.worker_runner_template(self._cfg(worker_runner="codex exec {prompt_file}")),
             "codex exec {prompt_file}",
         )
 
@@ -518,7 +518,7 @@ class TestConfigValidation(unittest.TestCase):
         from pathlib import Path
         schema = json.loads(
             (Path(__file__).resolve().parent.parent
-             / "loops_harness" / "payload" / "core" / "config.schema.json").read_text(encoding="utf-8")
+             / "prumo" / "payload" / "core" / "config.schema.json").read_text(encoding="utf-8")
         )
         prop = schema["properties"]["worker_runner"]
         self.assertEqual(prop["type"], "string")

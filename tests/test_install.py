@@ -26,29 +26,29 @@ class InstallCase(unittest.TestCase):
         )
 
     def test_install_subcommand_form_accepted(self):
-        # The documented PyPI invocation is `loops install <target>`; the shim
+        # The documented PyPI invocation is `prumo install <target>`; the shim
         # must accept the same optional leading "install" token.
         r = subprocess.run(
             [sys.executable, str(INSTALL_PY), "install", str(self.target)],
             capture_output=True, text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((self.target / ".loops" / "loops.py").exists())
+        self.assertTrue((self.target / ".prumo" / "prumo.py").exists())
 
     def test_core_templates_installed_but_core_not_created(self):
-        # The installer ships the core.md/core.json templates into .loops/templates/
-        # but deliberately does NOT create .loops/core.md — the core is human-owned,
+        # The installer ships the core.md/core.json templates into .prumo/templates/
+        # but deliberately does NOT create .prumo/core.md — the core is human-owned,
         # drafted in the core interview, never machine-written.
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
-        core_md_tpl = self.target / ".loops" / "templates" / "core.md"
-        core_json_tpl = self.target / ".loops" / "templates" / "core.json"
+        core_md_tpl = self.target / ".prumo" / "templates" / "core.md"
+        core_json_tpl = self.target / ".prumo" / "templates" / "core.json"
         self.assertTrue(core_md_tpl.exists(), "templates/core.md missing")
         self.assertTrue(core_json_tpl.exists(), "templates/core.json missing")
-        self.assertFalse((self.target / ".loops" / "core.md").exists(),
-                         ".loops/core.md must not be created by the installer")
-        self.assertFalse((self.target / ".loops" / "core.json").exists(),
-                         ".loops/core.json must not be created by the installer")
+        self.assertFalse((self.target / ".prumo" / "core.md").exists(),
+                         ".prumo/core.md must not be created by the installer")
+        self.assertFalse((self.target / ".prumo" / "core.json").exists(),
+                         ".prumo/core.json must not be created by the installer")
         # the json template is valid JSON with the core keys
         data = json.loads(core_json_tpl.read_text(encoding="utf-8"))
         for key in ("about", "solves", "innermost_core", "inspirations"):
@@ -58,9 +58,9 @@ class InstallCase(unittest.TestCase):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         text = (self.target / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("<!-- LOOPS:BEGIN -->", text)
-        self.assertIn("<!-- LOOPS:END -->", text)
-        self.assertIn("LOOPS Protocol", text)
+        self.assertIn("<!-- PRUMO:BEGIN -->", text)
+        self.assertIn("<!-- PRUMO:END -->", text)
+        self.assertIn("Prumo Protocol", text)
 
     def test_managed_block_appended_to_existing(self):
         self.target.mkdir(parents=True)
@@ -69,9 +69,9 @@ class InstallCase(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         text = (self.target / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("# My project rules", text)
-        self.assertIn("<!-- LOOPS:BEGIN -->", text)
+        self.assertIn("<!-- PRUMO:BEGIN -->", text)
         # user content comes before the block
-        self.assertLess(text.index("# My project rules"), text.index("<!-- LOOPS:BEGIN -->"))
+        self.assertLess(text.index("# My project rules"), text.index("<!-- PRUMO:BEGIN -->"))
 
     def test_managed_block_replaced_in_place(self):
         r = self.install()
@@ -79,13 +79,13 @@ class InstallCase(unittest.TestCase):
         # corrupt the block content, keeping the markers
         agents = self.target / "AGENTS.md"
         text = agents.read_text(encoding="utf-8")
-        text = text.replace("LOOPS Protocol", "CORRUPTED STALE CONTENT", 1)
+        text = text.replace("Prumo Protocol", "CORRUPTED STALE CONTENT", 1)
         agents.write_text(text, encoding="utf-8")
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         new_text = agents.read_text(encoding="utf-8")
         self.assertNotIn("CORRUPTED STALE CONTENT", new_text)
-        self.assertIn("LOOPS Protocol", new_text)
+        self.assertIn("Prumo Protocol", new_text)
 
     def test_install_twice_is_idempotent(self):
         r = self.install()
@@ -100,7 +100,7 @@ class InstallCase(unittest.TestCase):
             if p.is_file():
                 key = str(p.relative_to(self.target))
                 # audit.log legitimately gains entries on re-init; state.json may be rewritten
-                if key in (".loops/audit.log",):
+                if key in (".prumo/audit.log",):
                     continue
                 self.assertIn(key, snapshot, f"new file appeared on reinstall: {key}")
                 self.assertEqual(snapshot[key], p.read_bytes(), f"file changed on reinstall: {key}")
@@ -108,13 +108,13 @@ class InstallCase(unittest.TestCase):
     def test_platform_devin_installs_devin_files(self):
         r = self.install("--platform", "devin")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((self.target / ".devin" / "skills" / "loops" / "SKILL.md").exists())
+        self.assertTrue((self.target / ".devin" / "skills" / "prumo" / "SKILL.md").exists())
         for role in ("scanner", "prototyper", "specifier", "builder", "reviewer", "publisher", "analyst"):
-            self.assertTrue((self.target / ".devin" / "agents" / f"loops-{role}.md").exists(),
-                            f"loops-{role}.md missing")
+            self.assertTrue((self.target / ".devin" / "agents" / f"prumo-{role}.md").exists(),
+                            f"prumo-{role}.md missing")
         self.assertTrue((self.target / ".devin" / "hooks.v1.json").exists())
-        self.assertTrue((self.target / ".loops" / "hooks" / "devin_guard.py").exists())
-        self.assertIn(".loops/.approvals/", (self.target / ".gitignore").read_text(encoding="utf-8"))
+        self.assertTrue((self.target / ".prumo" / "hooks" / "devin_guard.py").exists())
+        self.assertIn(".prumo/.approvals/", (self.target / ".gitignore").read_text(encoding="utf-8"))
 
     def test_platform_codex_skips_devin_files(self):
         r = self.install("--platform", "codex")
@@ -145,21 +145,21 @@ class InstallCase(unittest.TestCase):
         self.assertEqual(len(cmds), len(set(cmds)), f"duplicate hook entries: {cmds}")
 
     def test_failed_init_makes_installer_fail(self):
-        # simulate: make the copied loops.py non-executable garbage after copy?
+        # simulate: make the copied prumo.py non-executable garbage after copy?
         # simpler: install into a read-only-ish setup is fragile; instead check
-        # the installer propagates failure by pointing at a target whose .loops
-        # cannot be created (a FILE named .loops)
+        # the installer propagates failure by pointing at a target whose .prumo
+        # cannot be created (a FILE named .prumo)
         self.target.mkdir(parents=True)
-        (self.target / ".loops").write_text("not a dir", encoding="utf-8")
+        (self.target / ".prumo").write_text("not a dir", encoding="utf-8")
         r = self.install()
-        self.assertNotEqual(r.returncode, 0, "installer must fail when .loops is not a directory")
+        self.assertNotEqual(r.returncode, 0, "installer must fail when .prumo is not a directory")
 
     def test_upgrade_from_v1_workspace(self):
         """A workspace created by the v1 layout (no bolt_base in state) still installs."""
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         # simulate an old state.json missing v2 keys
-        state_path = self.target / ".loops" / "state.json"
+        state_path = self.target / ".prumo" / "state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         for key in ("bolt_base", "baseline"):
             state.pop(key, None)
@@ -168,7 +168,7 @@ class InstallCase(unittest.TestCase):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         r2 = subprocess.run(
-            [sys.executable, str(self.target / ".loops" / "loops.py"), "status"],
+            [sys.executable, str(self.target / ".prumo" / "prumo.py"), "status"],
             cwd=self.target, capture_output=True, text=True,
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)

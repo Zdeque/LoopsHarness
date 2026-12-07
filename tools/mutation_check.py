@@ -16,8 +16,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CORE = ROOT / "loops_harness" / "payload" / "core" / "loops.py"
-GUARD = ROOT / "loops_harness" / "payload" / "core" / "hooks" / "devin_guard.py"
+CORE = ROOT / "prumo" / "payload" / "core" / "prumo.py"
+GUARD = ROOT / "prumo" / "payload" / "core" / "hooks" / "devin_guard.py"
 
 
 def sha(path):
@@ -59,7 +59,7 @@ MUTATIONS = [
         CORE,
         '    entries = state.get("sealed_files") or []\n    if not entries:\n',
         '    entries = []\n    if not entries:\n',
-        ["tests.test_loops_flow"],
+        ["tests.test_prumo_flow"],
     ),
     (
         "disable the .sealed guard block",
@@ -76,10 +76,10 @@ MUTATIONS = [
         ["tests.test_amend_spec"],
     ),
     (
-        "run-worker drops LOOPS_MODE=worker from the child env",
+        "run-worker drops PRUMO_MODE=worker from the child env",
         CORE,
-        '    env["LOOPS_MODE"] = "worker"\n',
-        '    env.pop("LOOPS_MODE", None)\n',
+        '    env["PRUMO_MODE"] = "worker"\n',
+        '    env.pop("PRUMO_MODE", None)\n',
         ["tests.test_run_worker"],
     ),
     (

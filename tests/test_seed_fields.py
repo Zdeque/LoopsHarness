@@ -13,12 +13,12 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CORE_LOOPS = REPO_ROOT / "loops_harness" / "payload" / "core" / "loops.py"
-TEMPLATES = REPO_ROOT / "loops_harness" / "payload" / "templates"
+CORE_PY = REPO_ROOT / "prumo" / "payload" / "core" / "prumo.py"
+TEMPLATES = REPO_ROOT / "prumo" / "payload" / "templates"
 
-spec = importlib.util.spec_from_file_location("loops_core_for_seed_tests", CORE_LOOPS)
-loops = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(loops)
+spec = importlib.util.spec_from_file_location("prumo_core_for_seed_tests", CORE_PY)
+prumo_core = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prumo_core)
 
 CORE_LINK = "How this loop serves the core (§1)"
 PROBLEM = "Core Problem / Goal (§2)"
@@ -68,7 +68,7 @@ class SeedCase(unittest.TestCase):
         return text
 
     def missing(self, text):
-        return loops.seed_missing_fields(text)
+        return prumo_core.seed_missing_fields(text)
 
 
 class TestSeedRequiredFields(SeedCase):

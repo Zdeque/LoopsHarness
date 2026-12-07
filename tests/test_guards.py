@@ -9,10 +9,10 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.test_loops_flow import LoopsTestCase, load_state, write_state, write_state_polled
+from tests.test_prumo_flow import PrumoTestCase, load_state, write_state, write_state_polled
 
 
-class TestGuards(LoopsTestCase):
+class TestGuards(PrumoTestCase):
 
     # --- artifact validation ---------------------------------------------
 
@@ -100,7 +100,7 @@ class TestGuards(LoopsTestCase):
         # fill the log but write NO files in the prototype sandbox
         text = self._seeded_template("02_prototype_log.md") + "\n" + self._marker() + "\n"
         self.write_artifact("02_prototype_log.md", text)
-        sandbox = self.target / ".loops" / "prototypes" / "loop_01"
+        sandbox = self.target / ".prumo" / "prototypes" / "loop_01"
         if sandbox.exists():
             for p in list(sandbox.iterdir()):
                 p.unlink()
@@ -125,7 +125,7 @@ class TestGuards(LoopsTestCase):
     # --- close-loop when history exists -------------------------------------
 
     def test_close_loop_refuses_existing_history(self):
-        hist = self.target / ".loops" / "history" / "loop_01"
+        hist = self.target / ".prumo" / "history" / "loop_01"
         hist.mkdir(parents=True)
         st = load_state(self.target)
         st["stage"] = "CLOSE_LOOP"
@@ -146,7 +146,7 @@ class TestGuards(LoopsTestCase):
 
     def test_unconfigured_gates_exit_4(self):
         # restore the default config (blank gate commands)
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["gates"] = [
             {"name": "Lint", "cmd": ""},
@@ -166,7 +166,7 @@ class TestGuards(LoopsTestCase):
         # at an unconfigured GATE, `next --json` carries machine-readable
         # unconfigured_gates / unconfigured_plugins arrays alongside WAIT_HUMAN
         self.goto_build()  # ends in GATE with configured gates
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["gates"] = [
             {"name": "Lint", "cmd": ""},
@@ -207,7 +207,7 @@ class TestGuards(LoopsTestCase):
         (self.target / "src" / "evil.py").write_text("# out of scope\n", encoding="utf-8")
         r = self.run_cmd("gate")
         self.assertEqual(r.returncode, 1)
-        le = self.target / ".loops" / "artifacts" / "last_error.txt"
+        le = self.target / ".prumo" / "artifacts" / "last_error.txt"
         self.assertIn("src/evil.py", le.read_text(encoding="utf-8"))
 
     def test_in_scope_dir_entry_passes(self):
@@ -259,7 +259,7 @@ class TestGuards(LoopsTestCase):
     # --- timeouts ----------------------------------------------------------------
 
     def test_gate_timeout_fails(self):
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         py = shlex.quote(sys.executable)
         cfg["gates"] = [
@@ -269,27 +269,27 @@ class TestGuards(LoopsTestCase):
         self.goto_build()
         r = self.run_cmd("gate")
         self.assertEqual(r.returncode, 1)
-        ev = self.target / ".loops" / "artifacts" / "05_evidence.md"
+        ev = self.target / ".prumo" / "artifacts" / "05_evidence.md"
         self.assertIn("TIMEOUT", ev.read_text(encoding="utf-8"))
 
     def test_gate_logs_written_per_attempt(self):
         self.goto_build()
         self.must_mutate("gate")
-        evdir = self.target / ".loops" / "artifacts" / "evidence" / "bolt_01"
+        evdir = self.target / ".prumo" / "artifacts" / "evidence" / "bolt_01"
         self.assertTrue(evdir.exists(), "evidence attempt dir should exist")
         attempt = evdir / "attempt_01"
         self.assertTrue(attempt.exists(), f"attempt_01 missing; found {list(evdir.iterdir()) if evdir.exists() else 'nothing'}")
         logs = list(attempt.iterdir())
         self.assertTrue(logs, "at least one gate log file expected")
         # A passing gate moved to REVIEW, which seals 05_evidence.md into
-        # .loops/.sealed/ (Session 10 physical blind review): read it there.
-        ev = (self.target / ".loops" / ".sealed" / "05_evidence.md").read_text(encoding="utf-8")
+        # .prumo/.sealed/ (Session 10 physical blind review): read it there.
+        ev = (self.target / ".prumo" / ".sealed" / "05_evidence.md").read_text(encoding="utf-8")
         self.assertIn("Full log:", ev)
 
     # --- failing plugin -------------------------------------------------------------
 
     def test_failing_enabled_plugin_fails(self):
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         py = shlex.quote(sys.executable)
         cfg["plugins"] = [
@@ -299,10 +299,10 @@ class TestGuards(LoopsTestCase):
         self.goto_build()
         r = self.run_cmd("gate")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("web_visual", (self.target / ".loops" / "artifacts" / "last_error.txt").read_text(encoding="utf-8"))
+        self.assertIn("web_visual", (self.target / ".prumo" / "artifacts" / "last_error.txt").read_text(encoding="utf-8"))
 
     def test_disabled_plugin_skipped(self):
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         py = shlex.quote(sys.executable)
         cfg["plugins"] = [
@@ -316,7 +316,7 @@ class TestGuards(LoopsTestCase):
 
     def test_digest_line_edit_allowed_other_edit_tamper(self):
         self.goto_build()
-        spec = self.target / ".loops" / "artifacts" / "04_spec.md"
+        spec = self.target / ".prumo" / "artifacts" / "04_spec.md"
         text = spec.read_text(encoding="utf-8")
         # editing the digest line value: allowed (masked)
         import re
@@ -339,7 +339,7 @@ class TestGuards(LoopsTestCase):
 
     def test_missing_approver_exit_5(self):
         self.fill_seed()
-        r = self.run_cmd("seed", env_extra={"LOOPS_APPROVER": ""})
+        r = self.run_cmd("seed", env_extra={"PRUMO_APPROVER": ""})
         self.assertEqual(r.returncode, 5)
         self.assertIn("approver", (r.stderr + r.stdout).lower())
 
@@ -354,23 +354,23 @@ class TestGuards(LoopsTestCase):
         self.fill_seed()
         r = self.run_cmd("seed", "--approved-by", "Ana Silva")
         self.assertEqual(r.returncode, 0, r.stderr)
-        seed = (self.target / ".loops" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
+        seed = (self.target / ".prumo" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
         self.assertIn("`Ana Silva`", seed)
-        audit = (self.target / ".loops" / "audit.log").read_text(encoding="utf-8")
+        audit = (self.target / ".prumo" / "audit.log").read_text(encoding="utf-8")
         self.assertIn("Ana Silva", audit)
 
     def test_no_artifact_written_on_rejected_approval(self):
         self.fill_seed()
-        before = (self.target / ".loops" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
+        before = (self.target / ".prumo" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
         r = self.run_cmd("seed", "--approved-by", "Devin")
         self.assertEqual(r.returncode, 5)
-        after = (self.target / ".loops" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
+        after = (self.target / ".prumo" / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
         self.assertEqual(before, after, "artifact must not change when approval is rejected")
 
     # --- worker mode --------------------------------------------------------------
 
     def test_worker_mode_refuses_state_changing_commands(self):
-        env = {"LOOPS_MODE": "worker"}
+        env = {"PRUMO_MODE": "worker"}
         for args in [
             ("next",), ("advance",), ("gate",), ("seed",), ("choose", "--option", "A"),
             ("proto", "--action", "lock"), ("approve-spec",), ("next-bolt",),
@@ -397,7 +397,7 @@ class TestGuards(LoopsTestCase):
         self.must_mutate("proto", "--action", "lock", "--variant", "Variant A")
         self.fill_intent()
         self.fill_spec()
-        spec = self.target / ".loops" / "artifacts" / "04_spec.md"
+        spec = self.target / ".prumo" / "artifacts" / "04_spec.md"
         text = spec.read_text(encoding="utf-8")
         text = text.replace("Core module initializes and exits with code `0`.",
                             "Core module is fast and initializes.")
@@ -459,8 +459,8 @@ class TestGuards(LoopsTestCase):
         # Even a completely filled seed cannot start a loop while the project
         # core is absent: the core interview is phase A and comes first.
         self.fill_seed()
-        (self.target / ".loops" / "core.json").unlink()
-        (self.target / ".loops" / "core.md").unlink()
+        (self.target / ".prumo" / "core.json").unlink()
+        (self.target / ".prumo" / "core.md").unlink()
         r = self.run_cmd("seed")
         self.assertEqual(r.returncode, 1)
         self.assertIn("seed: the project core is missing or invalid", r.stderr)
@@ -515,7 +515,7 @@ class TestGuards(LoopsTestCase):
         self.fill_spec()
         self.must_mutate("advance")
         self.must_mutate("approve-spec")
-        fb = self.target / ".loops" / "artifacts" / "human_feedback.md"
+        fb = self.target / ".prumo" / "artifacts" / "human_feedback.md"
         self.assertFalse(fb.exists(), "feedback must be cleared on approve-spec")
 
     def test_rework_deploy_confirm_routes_to_publish(self):
@@ -548,7 +548,7 @@ class TestGuards(LoopsTestCase):
         self.assertIn("feedback", r.stderr.lower())
 
 
-class TestDoctor(LoopsTestCase):
+class TestDoctor(PrumoTestCase):
     """`doctor` health-report behavior — including the fixed AGENTS.md check
     (PASS exactly when both managed-block markers exist) and plugin validation
     (an enabled plugin with a blank command is a FAIL, mirroring gates)."""
@@ -566,15 +566,15 @@ class TestDoctor(LoopsTestCase):
         return None
 
     def _write_config(self, cfg):
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
     def _read_config(self):
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         return json.loads(cfg_path.read_text(encoding="utf-8"))
 
     def test_healthy_workspace_passes(self):
-        # the LoopsTestCase workspace is fully configured: every check PASSes,
+        # the PrumoTestCase workspace is fully configured: every check PASSes,
         # doctor exits 0
         r = self._doctor()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -585,11 +585,11 @@ class TestDoctor(LoopsTestCase):
 
     def test_agents_pass_requires_both_markers(self):
         # regression pin: the check was inverted — it WARNed precisely when the
-        # markers existed. Both LOOPS:BEGIN and LOOPS:END must be present for PASS.
+        # markers existed. Both PRUMO:BEGIN and PRUMO:END must be present for PASS.
         r = self._doctor()
         self.assertEqual(self._status_of(r.stdout, "agents"), "PASS", r.stdout)
         detail = [ln for ln in r.stdout.splitlines() if "agents:" in ln][0]
-        self.assertIn("LOOPS markers", detail)
+        self.assertIn("Prumo markers", detail)
 
     def test_agents_warn_when_file_missing(self):
         (self.target / "AGENTS.md").unlink()
@@ -601,8 +601,8 @@ class TestDoctor(LoopsTestCase):
     def test_agents_warn_when_end_marker_missing(self):
         agents = self.target / "AGENTS.md"
         text = agents.read_text(encoding="utf-8")
-        self.assertIn("<!-- LOOPS:END -->", text)
-        agents.write_text(text.replace("<!-- LOOPS:END -->", ""), encoding="utf-8")
+        self.assertIn("<!-- PRUMO:END -->", text)
+        agents.write_text(text.replace("<!-- PRUMO:END -->", ""), encoding="utf-8")
         r = self._doctor()
         self.assertEqual(self._status_of(r.stdout, "agents"), "WARN", r.stdout)
 
@@ -631,7 +631,7 @@ class TestDoctor(LoopsTestCase):
         cfg = self._read_config()
         py = shlex.quote(sys.executable)
         cfg["plugins"] = [{"name": "visual_proof", "enabled": True,
-                           "cmd": f"{py} .loops/plugins/web_visual.py"}]
+                           "cmd": f"{py} .prumo/plugins/web_visual.py"}]
         self._write_config(cfg)
         r = self._doctor()
         self.assertEqual(self._status_of(r.stdout, "plugins"), "PASS", r.stdout)
@@ -646,7 +646,7 @@ class TestDoctor(LoopsTestCase):
         self.assertEqual(r.returncode, 1)
 
     def test_doctor_allowed_in_worker_mode(self):
-        r = self.run_cmd("doctor", env_extra={"LOOPS_MODE": "worker"})
+        r = self.run_cmd("doctor", env_extra={"PRUMO_MODE": "worker"})
         self.assertNotEqual(r.returncode, 3, "doctor is read-only and must run in worker mode")
 
     # --- project core health -------------------------------------------------------------
@@ -654,7 +654,7 @@ class TestDoctor(LoopsTestCase):
     def test_core_warns_when_not_defined(self):
         # A fresh install has no core: that is a WARN (the interview is next),
         # not a failure.
-        self.assertFalse((self.target / ".loops" / "core.md").exists())
+        self.assertFalse((self.target / ".prumo" / "core.md").exists())
         r = self._doctor()
         self.assertEqual(self._status_of(r.stdout, "core"), "WARN", r.stdout)
         self.assertIn("not defined yet", r.stdout)
@@ -668,7 +668,7 @@ class TestDoctor(LoopsTestCase):
 
     def test_core_fails_when_md_hand_edited(self):
         self.write_valid_core()
-        core_md = self.target / ".loops" / "core.md"
+        core_md = self.target / ".prumo" / "core.md"
         core_md.write_text(core_md.read_text(encoding="utf-8") + "\nhand edit\n", encoding="utf-8")
         r = self._doctor()
         self.assertEqual(self._status_of(r.stdout, "core"), "FAIL", r.stdout)
@@ -677,7 +677,7 @@ class TestDoctor(LoopsTestCase):
         self.assertEqual(r.returncode, 1, "a FAIL core check must exit 1")
 
     def test_core_fails_when_json_malformed(self):
-        (self.target / ".loops" / "core.json").write_text("{ not json\n", encoding="utf-8")
+        (self.target / ".prumo" / "core.json").write_text("{ not json\n", encoding="utf-8")
         r = self._doctor()
         self.assertEqual(self._status_of(r.stdout, "core"), "FAIL", r.stdout)
         self.assertNotIn("Traceback", r.stderr)

@@ -19,12 +19,12 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CORE_LOOPS = REPO_ROOT / "loops_harness" / "payload" / "core" / "loops.py"
-TEMPLATES = REPO_ROOT / "loops_harness" / "payload" / "templates"
+CORE_PY = REPO_ROOT / "prumo" / "payload" / "core" / "prumo.py"
+TEMPLATES = REPO_ROOT / "prumo" / "payload" / "templates"
 
-spec = importlib.util.spec_from_file_location("loops_core_for_docs_contract", CORE_LOOPS)
-loops = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(loops)
+spec = importlib.util.spec_from_file_location("prumo_core_for_docs_contract", CORE_PY)
+prumo_core = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prumo_core)
 
 
 def flat(text):
@@ -37,22 +37,22 @@ class TestDirectivePayloadContract(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.tmp = tempfile.TemporaryDirectory()
-        self.ws = loops.Workspace(str(Path(self.tmp.name) / "repo" / ".loops"))
+        self.ws = prumo_core.Workspace(str(Path(self.tmp.name) / "repo" / ".prumo"))
         self.ws.workspace.mkdir(parents=True, exist_ok=True)
         self.ws.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        self.cfg = json.loads(json.dumps(loops.DEFAULT_CONFIG))
+        self.cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def payload(self, stage, **state_over):
-        state = dict(loops.DEFAULT_STATE)
+        state = dict(prumo_core.DEFAULT_STATE)
         state["stage"] = stage
         state.update(state_over)
-        return loops.build_next_json(self.ws, state, self.cfg, "")
+        return prumo_core.build_next_json(self.ws, state, self.cfg, "")
 
     def test_worker_stages_never_carry_a_question(self):
-        for stage in sorted(loops.WORKER_STAGES):
+        for stage in sorted(prumo_core.WORKER_STAGES):
             with self.subTest(stage=stage):
                 payload = self.payload(stage)
                 self.assertEqual(payload["directive"], "DISPATCH_WORKER")
@@ -91,7 +91,7 @@ class TestGuidanceAgreesOnTheDispatchContract(unittest.TestCase):
 
     def guidance(self):
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
-        skill = (TEMPLATES / "devin" / "skills" / "loops" / "SKILL.md").read_text(encoding="utf-8")
+        skill = (TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md").read_text(encoding="utf-8")
         return (agents, "AGENTS.md"), (skill, "SKILL.md")
 
     def test_dispatch_sections_do_not_reference_a_question(self):
@@ -111,7 +111,7 @@ class TestGuidanceAgreesOnTheDispatchContract(unittest.TestCase):
                           f"{name} never tells the orchestrator to read `question`")
 
     def test_machine_has_exactly_one_question_carrier(self):
-        src = CORE_LOOPS.read_text(encoding="utf-8")
+        src = CORE_PY.read_text(encoding="utf-8")
         # every `out["question"]` assignment sits in a WAIT_HUMAN/CIRCUIT_BREAKER branch
         self.assertNotIn('out["question"] = q\n        return out\n\n    out["directive"] = "UNKNOWN"',
                          src)
@@ -123,12 +123,12 @@ class TestGuidanceAgreesOnTheSpecAmendStages(unittest.TestCase):
     """The guard and the CLI must agree on where amending a frozen spec is legal."""
 
     def test_guard_stages_equal_cli_stages(self):
-        guard_path = (REPO_ROOT / "loops_harness" / "payload" / "core" / "hooks"
+        guard_path = (REPO_ROOT / "prumo" / "payload" / "core" / "hooks"
                       / "devin_guard.py")
         gspec = importlib.util.spec_from_file_location("guard_for_docs_contract", guard_path)
         guard = importlib.util.module_from_spec(gspec)
         gspec.loader.exec_module(guard)
-        self.assertEqual(set(guard.SPEC_AMEND_STAGES), set(loops.AMEND_SPEC_STAGES))
+        self.assertEqual(set(guard.SPEC_AMEND_STAGES), set(prumo_core.AMEND_SPEC_STAGES))
 
     def test_agents_template_states_the_freeze_rule_as_the_digest_check(self):
         """The mechanism table says the freeze is enforced by the digest check at

@@ -1,6 +1,6 @@
 """Gaps in state versioning and chained directives (Sessions 8-9, 13).
 
-`tests/test_loops_flow.py` already covers: the two fields and their defaults,
+`tests/test_prumo_flow.py` already covers: the two fields and their defaults,
 one increment per command (seed/advance/choose/proto/approve-spec/gate/…),
 `next`/`core --render-md` never bumping, stale rejection and its precedence
 over stage validation, read-only commands never gated, legacy migration, the
@@ -22,10 +22,10 @@ import shlex
 import sys
 import unittest
 
-from tests.test_loops_flow import LoopsTestCase, load_state, write_state_polled
+from tests.test_prumo_flow import PrumoTestCase, load_state, write_state_polled
 
 
-class VersionCase(LoopsTestCase):
+class VersionCase(PrumoTestCase):
 
     def versions(self):
         s = load_state(self.target)
@@ -72,7 +72,7 @@ class TestOneIncrementPerCommand(VersionCase):
         state = load_state(self.target)
         state["stage"] = "BUILD"
         write_state_polled(self.target, state)
-        spec = self.target / ".loops" / "artifacts" / "04_spec.md"
+        spec = self.target / ".prumo" / "artifacts" / "04_spec.md"
         text = spec.read_text(encoding="utf-8")
         self.assertIn("  - `src/app.py`", text)
         spec.write_text(text.replace("  - `src/app.py`",
@@ -122,7 +122,7 @@ class TestOneIncrementPerCommand(VersionCase):
 
     def test_reset_breaker_increments_once(self):
         self.goto_build()
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["max_retries"] = 0
         cfg["gates"] = [{"name": "Lint",
@@ -135,7 +135,7 @@ class TestOneIncrementPerCommand(VersionCase):
     def test_breaker_trip_is_a_mutation_too(self):
         """A failing gate that trips the breaker saves state: +1."""
         self.goto_build()
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["max_retries"] = 0
         cfg["gates"] = [{"name": "Lint",
@@ -150,7 +150,7 @@ class TestOneIncrementPerCommand(VersionCase):
     def test_failing_gate_without_a_trip_also_bumps_once(self):
         """A gate failure below max_retries routes to BUILD: still one save."""
         self.goto_build()
-        cfg_path = self.target / ".loops" / "config.json"
+        cfg_path = self.target / ".prumo" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["max_retries"] = 5
         cfg["gates"] = [{"name": "Lint",
@@ -172,7 +172,7 @@ class TestStaleAcrossEveryPath(VersionCase):
     def stale(self, *args):
         state = load_state(self.target)
         state["last_polled_version"] = 0
-        (self.target / ".loops" / "state.json").write_text(
+        (self.target / ".prumo" / "state.json").write_text(
             json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         r = self.run_cmd(*args)
         self.assertEqual(r.returncode, 1, f"{args}: expected exit 1, got {r.returncode}\n{r.stderr}")
@@ -207,7 +207,7 @@ class TestStaleAcrossEveryPath(VersionCase):
 
     def test_stale_refusal_leaves_the_state_byte_identical(self):
         self.goto_build()
-        path = self.target / ".loops" / "state.json"
+        path = self.target / ".prumo" / "state.json"
         state = load_state(self.target)
         state["last_polled_version"] = 0
         path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")

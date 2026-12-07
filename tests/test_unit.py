@@ -1,4 +1,4 @@
-"""Pure-function unit tests for loops_harness/payload/core/loops.py.
+"""Pure-function unit tests for prumo/payload/core/prumo.py.
 
 No subprocesses: imports the module directly and exercises the helpers.
 """
@@ -13,54 +13,54 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CORE_LOOPS = REPO_ROOT / "loops_harness" / "payload" / "core" / "loops.py"
-TEMPLATES = REPO_ROOT / "loops_harness" / "payload" / "templates"
+CORE_PY = REPO_ROOT / "prumo" / "payload" / "core" / "prumo.py"
+TEMPLATES = REPO_ROOT / "prumo" / "payload" / "templates"
 
-spec = importlib.util.spec_from_file_location("loops_core", CORE_LOOPS)
-loops = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(loops)
+spec = importlib.util.spec_from_file_location("prumo_core", CORE_PY)
+prumo_core = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prumo_core)
 
 
 class TestSetField(unittest.TestCase):
     def test_replaces_value_in_section(self):
         text = "## 5. Sign-off\n\n- **Decision:** `PENDING`\n"
-        out = loops.set_field(text, "5", "Decision", "`APPROVED`")
+        out = prumo_core.set_field(text, "5", "Decision", "`APPROVED`")
         self.assertIn("- **Decision:** `APPROVED`", out)
 
     def test_header_section_none(self):
         text = "- **Status:** `DRAFT`\n\n---\n\n## 1. X\n"
-        out = loops.set_field(text, None, "Status", "`READY`")
+        out = prumo_core.set_field(text, None, "Status", "`READY`")
         self.assertIn("- **Status:** `READY`", out)
 
     def test_missing_label_unchanged(self):
         import contextlib, io
         text = "## 5. Sign-off\n\n- **Other:** x\n"
         with contextlib.redirect_stderr(io.StringIO()):
-            out = loops.set_field(text, "5", "Decision", "y")
+            out = prumo_core.set_field(text, "5", "Decision", "y")
         self.assertEqual(out, text)
 
 
 class TestSubstitution(unittest.TestCase):
     def test_loop_1(self):
-        out = loops.substitute_loop_numbers("loop_01 and loop_02", 1)
+        out = prumo_core.substitute_loop_numbers("loop_01 and loop_02", 1)
         self.assertIn("loop_01", out)
         self.assertIn("loop_02", out)
 
     def test_loop_9_to_10(self):
         # Templates carry literal loop_01 (current) / loop_02 (next).
-        out = loops.substitute_loop_numbers("loop_01 archive in loop_02", 10)
+        out = prumo_core.substitute_loop_numbers("loop_01 archive in loop_02", 10)
         self.assertIn("loop_10", out)
         self.assertIn("loop_11", out)
         self.assertNotIn("loop_01 ", out)
 
     def test_loop_99_to_100(self):
-        out = loops.substitute_loop_numbers("loop_01 then loop_02", 100)
+        out = prumo_core.substitute_loop_numbers("loop_01 then loop_02", 100)
         self.assertIn("loop_100", out)
         self.assertIn("loop_101", out)
         self.assertNotIn("loop_99", out)
 
     def test_bolt_substitution(self):
-        out = loops.substitute_bolt_numbers("bolt_01", 3)
+        out = prumo_core.substitute_bolt_numbers("bolt_01", 3)
         self.assertIn("bolt_03", out)
 
 
@@ -75,27 +75,27 @@ class TestSpecDigest(unittest.TestCase):
             tmp = Path(d)
             base = "hello spec\n"
             p = self._write_spec(tmp, base)
-            d1 = loops.spec_digest(p)
-            loops.write_spec_digests(p, "abc123")
-            d2 = loops.spec_digest(p)
+            d1 = prumo_core.spec_digest(p)
+            prumo_core.write_spec_digests(p, "abc123")
+            d2 = prumo_core.spec_digest(p)
             self.assertEqual(d1, d2, "digest lines must be masked out of the hash")
 
     def test_other_edits_change_digest(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
             p = self._write_spec(tmp, "hello spec\n")
-            d1 = loops.spec_digest(p)
-            loops.write_spec_digests(p, "abc123")
+            d1 = prumo_core.spec_digest(p)
+            prumo_core.write_spec_digests(p, "abc123")
             with open(p, "a", encoding="utf-8") as fh:
                 fh.write("tampered\n")
-            d2 = loops.spec_digest(p)
+            d2 = prumo_core.spec_digest(p)
             self.assertNotEqual(d1, d2)
 
     def test_digest_is_sha256_of_masked(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
             p = self._write_spec(tmp, "content\n")
-            d = loops.spec_digest(p)
+            d = prumo_core.spec_digest(p)
             self.assertEqual(len(d), 64)
             self.assertEqual(d, hashlib.sha256("content\n".encode()).hexdigest())
 
@@ -118,18 +118,18 @@ class TestLintSpec(unittest.TestCase):
         )
 
     def test_valid_passes(self):
-        self.assertEqual(loops.lint_spec(self._valid_spec()), [])
+        self.assertEqual(prumo_core.lint_spec(self._valid_spec()), [])
 
     def test_pristine_template_fails(self):
         text = (TEMPLATES / "artifacts" / "04_spec.md").read_text(encoding="utf-8")
-        errors = loops.lint_spec(text)
+        errors = prumo_core.lint_spec(text)
         self.assertTrue(errors, "pristine template must fail lint_spec")
 
     def test_subjective_word_fails(self):
         spec_text = self._valid_spec().replace(
             "Module exits with code `0`.", "Module is fast and exits `0`."
         )
-        errors = loops.lint_spec(spec_text)
+        errors = prumo_core.lint_spec(spec_text)
         self.assertTrue(any("fast" in e for e in errors), f"expected subjective-word error: {errors}")
 
     def test_subjective_word_boundaries(self):
@@ -137,21 +137,21 @@ class TestLintSpec(unittest.TestCase):
         spec_text = self._valid_spec().replace(
             "Module exits with code `0`.", "Module exits with code `0` always."
         )
-        self.assertEqual(loops.lint_spec(spec_text), [])
+        self.assertEqual(prumo_core.lint_spec(spec_text), [])
 
     def test_missing_ac_fails(self):
         spec_text = self._valid_spec().replace("| `AC-01` | Module exits with code `0`. | `UNIT_TEST` | `Bolt 01` |\n", "")
-        errors = loops.lint_spec(spec_text)
+        errors = prumo_core.lint_spec(spec_text)
         self.assertTrue(errors)
 
     def test_bad_method_fails(self):
         spec_text = self._valid_spec().replace("`UNIT_TEST`", "`VIBES`")
-        errors = loops.lint_spec(spec_text)
+        errors = prumo_core.lint_spec(spec_text)
         self.assertTrue(any("VIBES" in e or "method" in e.lower() for e in errors), errors)
 
     def test_placeholder_files_fail(self):
         spec_text = self._valid_spec().replace("`src/app.py`", "`path/to/file.py`")
-        errors = loops.lint_spec(spec_text)
+        errors = prumo_core.lint_spec(spec_text)
         self.assertTrue(errors)
 
 
@@ -166,49 +166,49 @@ class TestLintMetrics(unittest.TestCase):
         )
 
     def test_valid_passes(self):
-        self.assertEqual(loops.lint_metrics(self._valid()), [])
+        self.assertEqual(prumo_core.lint_metrics(self._valid()), [])
 
     def test_undated_metric_fails(self):
         bad = self._valid().replace("`2026-01-01`", "`YYYY-MM-DD`")
-        errors = loops.lint_metrics(bad)
+        errors = prumo_core.lint_metrics(bad)
         self.assertTrue(errors, "placeholder date must fail")
 
     def test_missing_source_fails(self):
         bad = self._valid().replace("`analytics export`", "`<fill in>`")
-        errors = loops.lint_metrics(bad)
+        errors = prumo_core.lint_metrics(bad)
         self.assertTrue(errors, "placeholder source must fail")
 
     def test_not_measured_allowed(self):
         # a NOT MEASURED row with placeholder date/source is fine
-        errors = loops.lint_metrics(self._valid())
+        errors = prumo_core.lint_metrics(self._valid())
         self.assertEqual(errors, [])
 
 
 class TestValidateApprover(unittest.TestCase):
     def test_empty_rejected(self):
-        ok, _ = loops.validate_approver("", {})
+        ok, _ = prumo_core.validate_approver("", {})
         self.assertFalse(ok)
 
     def test_ai_names_rejected(self):
         for name in ["Devin", "Claude", "an AI agent", "bot", "ChatGPT helper"]:
-            ok, msg = loops.validate_approver(name, {})
+            ok, msg = prumo_core.validate_approver(name, {})
             self.assertFalse(ok, f"{name} should be rejected")
 
     def test_human_names_accepted(self):
         for name in ["Ana Silva", "Bob", "Mary-Ann O'Neil"]:
-            ok, _ = loops.validate_approver(name, {})
+            ok, _ = prumo_core.validate_approver(name, {})
             self.assertTrue(ok, f"{name} should be accepted")
 
     def test_allowlist_enforced(self):
         cfg = {"approvers": ["Ana Silva"]}
-        ok, _ = loops.validate_approver("Ana Silva", cfg)
+        ok, _ = prumo_core.validate_approver("Ana Silva", cfg)
         self.assertTrue(ok)
-        ok, _ = loops.validate_approver("Bob", cfg)
+        ok, _ = prumo_core.validate_approver("Bob", cfg)
         self.assertFalse(ok)
 
     def test_allowlist_case_insensitive(self):
         cfg = {"approvers": ["Ana Silva"]}
-        ok, _ = loops.validate_approver("ana silva", cfg)
+        ok, _ = prumo_core.validate_approver("ana silva", cfg)
         self.assertTrue(ok)
 
 
@@ -218,25 +218,25 @@ class TestValidateConfig(unittest.TestCase):
     def _quiet_validate(self, cfg):
         import io, contextlib
         with contextlib.redirect_stderr(io.StringIO()):
-            loops.validate_config(cfg)
+            prumo_core.validate_config(cfg)
 
     def test_defaults_valid(self):
-        self._quiet_validate(json.loads(json.dumps(loops.DEFAULT_CONFIG)))
+        self._quiet_validate(json.loads(json.dumps(prumo_core.DEFAULT_CONFIG)))
 
     def test_bad_gate_missing_name(self):
-        cfg = json.loads(json.dumps(loops.DEFAULT_CONFIG))
+        cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
         cfg["gates"] = [{"cmd": "x"}]
         with self.assertRaises(SystemExit):
             self._quiet_validate(cfg)
 
     def test_bad_timeout_type(self):
-        cfg = json.loads(json.dumps(loops.DEFAULT_CONFIG))
+        cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
         cfg["gate_timeout_sec"] = "abc"
         with self.assertRaises(SystemExit):
             self._quiet_validate(cfg)
 
     def test_approvers_must_be_list(self):
-        cfg = json.loads(json.dumps(loops.DEFAULT_CONFIG))
+        cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
         cfg["approvers"] = "Ana"
         with self.assertRaises(SystemExit):
             self._quiet_validate(cfg)
@@ -244,13 +244,13 @@ class TestValidateConfig(unittest.TestCase):
 
 class TestExpandPython(unittest.TestCase):
     def test_replaces_placeholder(self):
-        out = loops.expand_python("{python} script.py")
+        out = prumo_core.expand_python("{python} script.py")
         self.assertIn("script.py", out)
         self.assertNotIn("{python}", out)
         self.assertIn(sys.executable, out)
 
     def test_no_placeholder_unchanged(self):
-        self.assertEqual(loops.expand_python("make test"), "make test")
+        self.assertEqual(prumo_core.expand_python("make test"), "make test")
 
 
 class TestAuditChain(unittest.TestCase):
@@ -262,7 +262,7 @@ class TestAuditChain(unittest.TestCase):
     def test_empty_passes(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._write(Path(d), [])
-            st, _ = loops.verify_audit(p)
+            st, _ = prumo_core.verify_audit(p)
             self.assertIn(st, ("PASS", "WARN"))
 
     def test_tampered_fails(self):
@@ -272,21 +272,21 @@ class TestAuditChain(unittest.TestCase):
             # build a real chain using the audit() writer
             ws = type("WS", (), {})()
             ws.audit_path = audit_path
-            loops.audit(ws, "EVENT", key="value")
-            loops.audit(ws, "EVENT2", key="value2")
-            st, _ = loops.verify_audit(audit_path)
+            prumo_core.audit(ws, "EVENT", key="value")
+            prumo_core.audit(ws, "EVENT2", key="value2")
+            st, _ = prumo_core.verify_audit(audit_path)
             self.assertEqual(st, "PASS")
             # tamper with the first line
             lines = audit_path.read_text(encoding="utf-8").splitlines(keepends=True)
             lines[0] = lines[0].replace("value", "xxxxxx")
             audit_path.write_text("".join(lines), encoding="utf-8")
-            st, detail = loops.verify_audit(audit_path)
+            st, detail = prumo_core.verify_audit(audit_path)
             self.assertEqual(st, "FAIL")
 
     def test_legacy_unhashed_warns(self):
         with tempfile.TemporaryDirectory() as d:
             p = self._write(Path(d), ["2026-01-01T00:00:00+00:00 | OLD | x=1\n"])
-            st, _ = loops.verify_audit(p)
+            st, _ = prumo_core.verify_audit(p)
             self.assertEqual(st, "WARN")
 
     def test_values_with_spaces_json_quoted(self):
@@ -295,14 +295,14 @@ class TestAuditChain(unittest.TestCase):
             audit_path = tmp / "audit.log"
             ws = type("WS", (), {})()
             ws.audit_path = audit_path
-            loops.audit(ws, "EVENT", approved_by="Ana Silva")
+            prumo_core.audit(ws, "EVENT", approved_by="Ana Silva")
             line = audit_path.read_text(encoding="utf-8").strip()
             self.assertIn('approved_by="Ana Silva"', line)
 
 
 class TestSignoffFieldsExist(unittest.TestCase):
     def test_all_signoff_fields_in_templates(self):
-        for tpl_name, section, label in loops.SIGNOFF_FIELDS:
+        for tpl_name, section, label in prumo_core.SIGNOFF_FIELDS:
             if tpl_name == "bolt_template.md":
                 tpl_path = TEMPLATES / "artifacts" / tpl_name
                 if not tpl_path.exists():
@@ -318,13 +318,13 @@ class TestSignoffFieldsExist(unittest.TestCase):
 class TestProseTropesMatchGuide(unittest.TestCase):
     def test_tropes_in_style_guide(self):
         guide = (TEMPLATES / "style_guide.md").read_text(encoding="utf-8").lower()
-        missing = [t for t in loops.PROSE_TROPES if t.lower() not in guide]
+        missing = [t for t in prumo_core.PROSE_TROPES if t.lower() not in guide]
         self.assertEqual(missing, [], f"tropes missing from style guide: {missing}")
 
     def test_word_boundary_matching(self):
-        warnings = loops.prose_warnings("the realms of possibility\n")
+        warnings = prumo_core.prose_warnings("the realms of possibility\n")
         self.assertEqual(warnings, [], "'realms' must not match trope 'realm'")
-        warnings = loops.prose_warnings("a seamless experience\n")
+        warnings = prumo_core.prose_warnings("a seamless experience\n")
         self.assertTrue(warnings)
 
 
@@ -353,7 +353,7 @@ class TestBoltAllowedFilesParser(unittest.TestCase):
     def test_exact_and_dot_slash(self):
         with tempfile.TemporaryDirectory() as d:
             ws = self._make_ws(Path(d), self.SPEC)
-            allowed = loops._parse_bolt_allowed_files(ws, 1)
+            allowed = prumo_core._parse_bolt_allowed_files(ws, 1)
             self.assertIn("src/app.py", allowed)
             self.assertIn("src/util.py", allowed)
             self.assertNotIn("./src/util.py", allowed)
@@ -361,19 +361,19 @@ class TestBoltAllowedFilesParser(unittest.TestCase):
     def test_dir_entry_and_glob(self):
         with tempfile.TemporaryDirectory() as d:
             ws = self._make_ws(Path(d), self.SPEC)
-            allowed = loops._parse_bolt_allowed_files(ws, 2)
+            allowed = prumo_core._parse_bolt_allowed_files(ws, 2)
             self.assertIn("src/feature/", allowed)
             self.assertIn("docs/*.md", allowed)
             # matching logic
-            self.assertTrue(loops._path_allowed("src/feature/__init__.py", allowed))
-            self.assertTrue(loops._path_allowed("docs/guide.md", allowed))
-            self.assertFalse(loops._path_allowed("docs/guide.txt", allowed))
-            self.assertFalse(loops._path_allowed("src/other.py", allowed))
+            self.assertTrue(prumo_core._path_allowed("src/feature/__init__.py", allowed))
+            self.assertTrue(prumo_core._path_allowed("docs/guide.md", allowed))
+            self.assertFalse(prumo_core._path_allowed("docs/guide.txt", allowed))
+            self.assertFalse(prumo_core._path_allowed("src/other.py", allowed))
 
     def test_missing_bolt_returns_empty(self):
         with tempfile.TemporaryDirectory() as d:
             ws = self._make_ws(Path(d), self.SPEC)
-            self.assertEqual(loops._parse_bolt_allowed_files(ws, 9), [])
+            self.assertEqual(prumo_core._parse_bolt_allowed_files(ws, 9), [])
 
 
 class TestSeedMissingFields(unittest.TestCase):
@@ -417,7 +417,7 @@ class TestSeedMissingFields(unittest.TestCase):
         )
 
     def test_pristine_template_missing_entries_in_seed_section_order(self):
-        missing = loops.seed_missing_fields(self._template())
+        missing = prumo_core.seed_missing_fields(self._template())
         self.assertEqual(
             missing,
             [
@@ -433,7 +433,7 @@ class TestSeedMissingFields(unittest.TestCase):
         # The seed template was renumbered when the core ring was added:
         # problem §1->§2, audience §2->§3, success §6->§7. The validation
         # displays must cite the new numbers (regression pin for the stale-message fix).
-        missing = loops.seed_missing_fields(self._template())
+        missing = prumo_core.seed_missing_fields(self._template())
         self.assertIn("How this loop serves the core (§1)", missing)
         self.assertIn("Core Problem / Goal (§2)", missing)
         self.assertIn("Primary User (§3)", missing)
@@ -444,7 +444,7 @@ class TestSeedMissingFields(unittest.TestCase):
         self.assertNotIn("Observable Outcome (§6)", missing)
 
     def test_filled_passes(self):
-        self.assertEqual(loops.seed_missing_fields(self._filled()), [])
+        self.assertEqual(prumo_core.seed_missing_fields(self._filled()), [])
 
     def test_core_link_parenthetical_hint_counts_empty(self):
         text = self._filled()
@@ -455,7 +455,7 @@ class TestSeedMissingFields(unittest.TestCase):
             count=1,
             flags=re.M,
         )
-        self.assertIn("How this loop serves the core (§1)", loops.seed_missing_fields(text))
+        self.assertIn("How this loop serves the core (§1)", prumo_core.seed_missing_fields(text))
 
     def test_core_link_angle_bracket_tokens_count_empty(self):
         for value in ("<core link>", "<part one> <part two>"):
@@ -466,12 +466,12 @@ class TestSeedMissingFields(unittest.TestCase):
                     1,
                     "docs/example.md — *why:* tells the scanner which constraints matter",
                 )
-                self.assertIn("How this loop serves the core (§1)", loops.seed_missing_fields(text))
+                self.assertIn("How this loop serves the core (§1)", prumo_core.seed_missing_fields(text))
 
     def test_reference_target_without_why_is_decoration(self):
         text = self._fill_scalar_fields(self._template())
         text = self._set_reference(text, 2, "docs/example.md")
-        missing = loops.seed_missing_fields(text)
+        missing = prumo_core.seed_missing_fields(text)
         self.assertIn(
             "References (§4): Reference 2 has a target but no why — "
             "a reference without its why is decoration",
@@ -487,7 +487,7 @@ class TestSeedMissingFields(unittest.TestCase):
             1,
             "docs/example.md — *why:* tells the scanner which constraints matter",
         )
-        self.assertEqual(loops.seed_missing_fields(text), [])
+        self.assertEqual(prumo_core.seed_missing_fields(text), [])
 
     def test_markdown_closing_asterisk_is_not_a_rationale(self):
         # In the template's '*why:*' spelling, the closing '*' follows the
@@ -495,24 +495,24 @@ class TestSeedMissingFields(unittest.TestCase):
         # otherwise empty rationale look filled.
         text = self._fill_scalar_fields(self._template())
         text = self._set_reference(text, 1, "docs/example.md — *why:*")
-        missing = loops.seed_missing_fields(text)
+        missing = prumo_core.seed_missing_fields(text)
         self.assertTrue(any("Reference 1 has a target but no why" in e for e in missing), missing)
 
     def test_why_marker_is_lenient_and_case_insensitive(self):
         text = self._fill_scalar_fields(self._template())
         text = self._set_reference(text, 1, "docs/example.md — WHY: scanner context")
-        self.assertEqual(loops.seed_missing_fields(text), [])
+        self.assertEqual(prumo_core.seed_missing_fields(text), [])
 
     def test_parenthetical_rationale_counts_empty(self):
         text = self._fill_scalar_fields(self._template())
         text = self._set_reference(text, 1, "docs/example.md — *why:* (say why)")
-        missing = loops.seed_missing_fields(text)
+        missing = prumo_core.seed_missing_fields(text)
         self.assertTrue(any("Reference 1 has a target but no why" in e for e in missing), missing)
 
     def test_none_alone_needs_a_reason(self):
         text = self._fill_scalar_fields(self._template())
         text = self._set_reference(text, 1, "None")
-        missing = loops.seed_missing_fields(text)
+        missing = prumo_core.seed_missing_fields(text)
         self.assertIn(self.NONE_REASON_ERROR, missing)
         self.assertIn(self.NO_REFERENCE_ERROR, missing)
         self.assertFalse(any("decoration" in e for e in missing), missing)
@@ -527,27 +527,27 @@ class TestSeedMissingFields(unittest.TestCase):
             with self.subTest(value=value):
                 text = self._fill_scalar_fields(self._template())
                 text = self._set_reference(text, 1, value)
-                self.assertEqual(loops.seed_missing_fields(text), [])
+                self.assertEqual(prumo_core.seed_missing_fields(text), [])
 
     def test_valid_none_does_not_hide_decoration_on_other_references(self):
         text = self._fill_scalar_fields(self._template())
         text = self._set_reference(text, 1, "None — greenfield loop")
         text = self._set_reference(text, 2, "docs/example.md")
-        missing = loops.seed_missing_fields(text)
+        missing = prumo_core.seed_missing_fields(text)
         self.assertTrue(any("Reference 2 has a target but no why" in e for e in missing), missing)
         self.assertNotIn(self.NO_REFERENCE_ERROR, missing)
 
     def test_target_empty_with_why_filled_counts_as_unfilled(self):
         text = self._fill_scalar_fields(self._template())
         text = self._set_reference(text, 1, "— *why:* rationale without a target")
-        missing = loops.seed_missing_fields(text)
+        missing = prumo_core.seed_missing_fields(text)
         self.assertIn(self.NO_REFERENCE_ERROR, missing)
         self.assertFalse(any("decoration" in e for e in missing), missing)
 
     def test_reference_line_may_be_deleted_when_another_reference_is_valid(self):
         text = self._filled()
         text = re.sub(r"^- \*\*Reference 2:\*\*.*\n?", "", text, count=1, flags=re.M)
-        self.assertEqual(loops.seed_missing_fields(text), [])
+        self.assertEqual(prumo_core.seed_missing_fields(text), [])
 
 
 class TestUnconfiguredChecks(unittest.TestCase):
@@ -556,53 +556,53 @@ class TestUnconfiguredChecks(unittest.TestCase):
 
     def test_blank_gate_cmd_listed(self):
         cfg = {"gates": [{"name": "Lint", "cmd": ""}, {"name": "Tests", "cmd": "make test"}]}
-        self.assertEqual(loops._unconfigured_gates(cfg), ["Lint"])
+        self.assertEqual(prumo_core._unconfigured_gates(cfg), ["Lint"])
 
     def test_whitespace_only_gate_cmd_is_blank(self):
         cfg = {"gates": [{"name": "Lint", "cmd": "   "}]}
-        self.assertEqual(loops._unconfigured_gates(cfg), ["Lint"])
+        self.assertEqual(prumo_core._unconfigured_gates(cfg), ["Lint"])
 
     def test_configured_gates_not_listed(self):
         cfg = {"gates": [{"name": "Lint", "cmd": "ruff check ."}]}
-        self.assertEqual(loops._unconfigured_gates(cfg), [])
+        self.assertEqual(prumo_core._unconfigured_gates(cfg), [])
 
     def test_enabled_blank_plugin_listed(self):
         cfg = {"plugins": [{"name": "visual_proof", "enabled": True, "cmd": ""}]}
-        self.assertEqual(loops._unconfigured_plugins(cfg), ["visual_proof"])
+        self.assertEqual(prumo_core._unconfigured_plugins(cfg), ["visual_proof"])
 
     def test_disabled_blank_plugin_not_listed(self):
         # a disabled plugin never runs, so its blank cmd is not a defect
         cfg = {"plugins": [{"name": "visual_proof", "enabled": False, "cmd": ""}]}
-        self.assertEqual(loops._unconfigured_plugins(cfg), [])
+        self.assertEqual(prumo_core._unconfigured_plugins(cfg), [])
 
     def test_enabled_configured_plugin_not_listed(self):
         cfg = {"plugins": [{"name": "visual_proof", "enabled": True, "cmd": "{python} x.py"}]}
-        self.assertEqual(loops._unconfigured_plugins(cfg), [])
+        self.assertEqual(prumo_core._unconfigured_plugins(cfg), [])
 
 
 class TestDefaultConfig(unittest.TestCase):
     def test_worker_constraints_present(self):
         # worker_constraints are injected verbatim into every worker prompt;
         # the default config must ship at least the spec-immutability constraint
-        self.assertIn("worker_constraints", loops.DEFAULT_CONFIG)
-        self.assertTrue(loops.DEFAULT_CONFIG["worker_constraints"])
+        self.assertIn("worker_constraints", prumo_core.DEFAULT_CONFIG)
+        self.assertTrue(prumo_core.DEFAULT_CONFIG["worker_constraints"])
         self.assertIn(
-            "Never modify .loops/artifacts/04_spec.md after human approval.",
-            loops.DEFAULT_CONFIG["worker_constraints"],
+            "Never modify .prumo/artifacts/04_spec.md after human approval.",
+            prumo_core.DEFAULT_CONFIG["worker_constraints"],
         )
 
     def test_worker_runner_defaults_to_subagent(self):
         # Headless worker execution is optional and OFF by default: the shipped
         # value means "dispatch a sub-session", exactly as before.
-        self.assertEqual(loops.DEFAULT_CONFIG["worker_runner"], "subagent")
-        self.assertFalse(loops.worker_runner_configured(loops.DEFAULT_CONFIG))
+        self.assertEqual(prumo_core.DEFAULT_CONFIG["worker_runner"], "subagent")
+        self.assertFalse(prumo_core.worker_runner_configured(prumo_core.DEFAULT_CONFIG))
 
 
 class TestNextJsonShape(unittest.TestCase):
     """Lightweight shape checks on compute_question using real artifact text."""
 
     def test_opt_shape(self):
-        o = loops._opt("label", True, "desc", "cmd")
+        o = prumo_core._opt("label", True, "desc", "cmd")
         self.assertEqual(set(o), {"label", "recommended", "description", "command"})
 
     def test_parse_scan_options(self):
@@ -612,15 +612,15 @@ class TestNextJsonShape(unittest.TestCase):
             "- **Primary Unknown to Test in Prototype:** will users care\n\n"
             "### Option B: `Web`\n"
         )
-        opts = loops.parse_scan_options(text)
+        opts = prumo_core.parse_scan_options(text)
         self.assertEqual(len(opts), 2)
         self.assertEqual(opts[0]["letter"], "Option A")
         self.assertEqual(opts[0]["title"], "CLI tool")
         self.assertEqual(opts[0]["effort"], "S")
 
     def test_parse_candidates(self):
-        text = "### Candidate A: `More loops`\n### Candidate B: `Stop`\n"
-        cands = loops.parse_candidates(text)
+        text = "### Candidate A: `More prumo_core`\n### Candidate B: `Stop`\n"
+        cands = prumo_core.parse_candidates(text)
         self.assertEqual(len(cands), 2)
         self.assertEqual(cands[0]["label"], "Candidate A")
 
