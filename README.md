@@ -4,7 +4,6 @@
     <img src="assets/logo-light.svg" alt="Prumo — a plumb line, and the word Prumo in pixel lettering" width="340">
   </picture>
 
-  <h1>Prumo</h1>
 
   <p><strong>Your AI agent builds fast. Prumo makes it build straight.</strong></p>
 
