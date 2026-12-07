@@ -94,12 +94,14 @@ Then each loop's seed answers one question above all: *how does this loop serve 
 ## Quick start
 
 ```bash
-# clone the harness anywhere, then install it into your project
-python install.py /path/to/your-project
+pipx install loops-harness        # or: pip install loops-harness
 
+loops install /path/to/your-project
 cd /path/to/your-project
 git init && git add -A && git commit -m "start"   # the scope check needs git
 ```
+
+No pip? Clone this repo anywhere and run `python install.py /path/to/your-project` instead — same result. Either way your project carries its own copy of the harness in `.loops/`, so collaborators need nothing but Python to drive it.
 
 Then hand the first steps to your agent. On Devin CLI/Desktop, `/loops` is already installed and will:
 

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "loops-harness"
+description = "A human-steered engineering harness for AI agents — a deterministic, zero-dependency state machine that enforces the checkpoints where a person actually decides."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dynamic = ["version"]
+authors = [
+    {name = "Melquisedeque", email = "melquisedeque.rsousa@gmail.com"},
+]
+keywords = ["ai-agents", "state-machine", "orchestration", "code-review", "guardrails"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Zdeque/LoopsHarness"
+Issues = "https://github.com/Zdeque/LoopsHarness/issues"
+
+[project.scripts]
+loops = "loops_harness.cli:main"
+
+[tool.hatch.version]
+path = "loops_harness/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["loops_harness"]
