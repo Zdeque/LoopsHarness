@@ -62,26 +62,26 @@ class TestRender(DashboardCase):
     def test_page_shows_where_the_loop_is(self):
         self.drive_to_choose_scope()
         page = self.render()
-        self.assertIn('<span class="chip human current">CHOOSE_SCOPE</span>', page)
+        self.assertIn('<span class="chip human current">Choose scope</span>', page)
         # stages before the current one are marked done
-        self.assertIn('<span class="chip human done">SEED</span>', page)
-        self.assertIn('<span class="chip worker done">SCAN</span>', page)
+        self.assertIn('<span class="chip human done">Seed</span>', page)
+        self.assertIn('<span class="chip worker done">Scan</span>', page)
         self.assertIn("Key facts", page)
-        self.assertIn("CHOOSE_SCOPE (3/16)", page)
+        self.assertIn("Choose scope (3/16)", page)
 
     def test_page_shows_the_question_with_its_purpose(self):
         self.drive_to_choose_scope()
         page = self.render()
         self.assertIn("Which scope serves it?", page)
         self.assertIn('class="purpose"', page)
-        self.assertIn("loop_01 cuts toward: print a greeting from a CLI", page)
+        self.assertIn("run 01 cuts toward: print a greeting from a CLI", page)
         self.assertIn("Option A: Minimal hello CLI", page)
         self.assertIn("run: ", page)
 
     def test_page_shows_what_the_loop_is_cutting_toward(self):
         self.drive_to_choose_scope()
         page = self.render()
-        self.assertIn("This loop is cutting toward", page)
+        self.assertIn("This run is cutting toward", page)
         self.assertIn("print a greeting from a CLI", page)
 
     def test_page_shows_the_decision_log_newest_first(self):
@@ -91,7 +91,7 @@ class TestRender(DashboardCase):
         self.assertIn("Seed approved — scanning begins", page)
         self.assertIn("Worker output accepted", page)
         # the seed decision row names the approver
-        self.assertIn("approved_by=Ana Silva", page)
+        self.assertIn("approved by: Ana Silva", page)
 
     def test_page_shows_the_pending_directive(self):
         self.drive_to_choose_scope()
@@ -116,7 +116,7 @@ class TestRender(DashboardCase):
         state["stage"] = "DONE"
         state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
         page = self.render()
-        self.assertIn("loop complete", page)
+        self.assertIn("run complete", page)
 
     def test_user_content_is_escaped(self):
         self.drive_to_choose_scope()
@@ -180,7 +180,7 @@ class TestServer(DashboardCase):
         self.assertEqual(status, 200)
         self.assertTrue(headers.get("Content-Type", "").startswith("text/html"))
         self.assertEqual(headers.get("Cache-Control"), "no-store")
-        self.assertIn('<span class="chip human current">CHOOSE_SCOPE</span>', body)
+        self.assertIn('<span class="chip human current">Choose scope</span>', body)
         self.assertIn("Which scope serves it?", body)
 
     def test_gets_never_mutate_the_workspace(self):
@@ -204,12 +204,12 @@ class TestServer(DashboardCase):
         self.drive_to_choose_scope()
         url = self.serve()
         _, _, body1 = self.get(url)
-        self.assertIn("CHOOSE_SCOPE", body1)
+        self.assertIn('<span class="chip human current">Choose scope</span>', body1)
         # the human decides; the next render reflects it without a restart
         self.run_cmd("next")
         self.run_cmd("choose", "--option", "A")
         _, _, body2 = self.get(url)
-        self.assertIn("PROTOTYPE", body2)
+        self.assertIn('<span class="chip worker current">Prototype</span>', body2)
         self.assertIn("DISPATCH_WORKER", body2)
 
 

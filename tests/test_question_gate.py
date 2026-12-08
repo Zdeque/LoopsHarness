@@ -185,12 +185,12 @@ class TestQuestionsCarrySubstance(QuestionGateCase):
 
     def test_bolt_check_names_what_remains(self):
         q = self.question_at("BOLT_CHECK")
-        self.assertIn("Bolt 01 passed gate and review", q["text"])
+        self.assertIn("Build pass 01 passed gate and review", q["text"])
         self.assertIn("the build can be finished", q["text"])
 
     def test_deploy_confirm_names_the_outcome(self):
         q = self.question_at("DEPLOY_CONFIRM")
-        self.assertIn("unlocks MEASURE against the loop's outcome", q["text"])
+        self.assertIn("unlocks measuring against the run's outcome", q["text"])
         self.assertIn("prints and its test passes", q["text"])
 
     def test_close_loop_options_carry_candidate_substance(self):

@@ -41,8 +41,9 @@ Parse the JSON and act on `directive`:
 Ask the user exactly one `ask_user_question` call built from `question`, in
 this fixed minimal format:
 
-- Lead with one context line from `context`: loop, stage, progress — e.g.
-  "loop_02 · CHOOSE_SCOPE, stage 3/15 · retries 0/2".
+- Lead with the context line `context.context_line` verbatim — it already
+  carries run, stage, build pass and attempt in human-readable form, e.g.
+  "run 02 · Choose scope (stage 3/16) · build pass 01 · attempt 1 of 3".
 - Question text: `question.text`. Say `question.purpose` as its why.
 - Options: use `question.options` in order (the recommended option is already
   first — say "(recommended)" in its label). Use each option's `description`;

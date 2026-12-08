@@ -39,6 +39,70 @@ STAGE_ORDER = [
     "DEPLOY_CONFIRM", "MEASURE", "CLOSE_LOOP", "DONE",
 ]
 
+# Human-facing display names. The tokens (stage names, directives, state keys,
+# artifact filenames, audit events) are the machine contract and never change;
+# these labels are what humans read in text mode, status and the dashboard.
+# "loop" displays as "run", "bolt" as "build pass", "retries" as attempts.
+STAGE_LABELS = {
+    "SEED": "Seed",
+    "SCAN": "Scan",
+    "CHOOSE_SCOPE": "Choose scope",
+    "PROTOTYPE": "Prototype",
+    "PROTO_CHECK": "Prototype check",
+    "SPEC": "Spec",
+    "SPEC_APPROVAL": "Spec approval",
+    "BUILD": "Build",
+    "GATE": "Gate",
+    "REVIEW": "Review",
+    "BOLT_CHECK": "Build pass check",
+    "PUBLISH": "Publish",
+    "DEPLOY_CONFIRM": "Deploy confirm",
+    "MEASURE": "Measure",
+    "CLOSE_LOOP": "Close run",
+    "DONE": "Done",
+}
+
+DIRECTIVE_LABELS = {
+    "WAIT_HUMAN": "Decision needed",
+    "DISPATCH_WORKER": "Worker needed",
+    "RUN_LOCAL": "Run locally",
+    "CIRCUIT_BREAKER": "Circuit breaker tripped",
+    "DONE": "Done",
+}
+
+
+def stage_label(stage):
+    """The human-facing name of a stage token ('BOLT_CHECK' -> 'Build pass check')."""
+    return STAGE_LABELS.get(stage, stage)
+
+
+def directive_label(token):
+    """The human-facing name of a directive token ('WAIT_HUMAN' -> 'Decision needed')."""
+    return DIRECTIVE_LABELS.get(token, token)
+
+
+def directive_display(token):
+    """Friendly label with the machine token in parens when it adds information.
+
+    The parens keep text output greppable and teach the mapping; they are
+    dropped when the label already is the token ('Done (DONE)' helps nobody).
+    """
+    label = directive_label(token)
+    if label.upper().replace(" ", "_").replace("—", "_") == token:
+        return label
+    return f"{label} ({token})"
+
+
+def attempt_str(state, cfg):
+    """'attempt 1 of 3' — retries count failures, but humans count tries."""
+    return f"attempt {state.get('retries', 0) + 1} of {cfg.get('max_retries', 0) + 1}"
+
+
+def _trans_str(frm, to, extra=""):
+    """The human-readable rendering of a stage transition ('Scan -> Choose scope')."""
+    s = f"{stage_label(frm)} -> {stage_label(to)}"
+    return f"{s} ({extra})" if extra else s
+
 # What a human acting as the worker for a stage must produce. The text output
 # of `next` uses this to tell a hand-driving user what to write, because the
 # worker brief alone says "never run next/advance" and never names the role.
@@ -2020,7 +2084,7 @@ def dispatch_prompt(stage, state, cfg, ws):
     elif stage == "PROTOTYPE":
         parts += [
             "Role: prototyper",
-            f"Loop: {loop_s} | Round: {round_n}",
+            f"Loop: {loop_s} | Prototype round: {round_n}",
             f"Selected scope: {state.get('selected_scope', '')}",
             "Allowed inputs: 01_sinais.md + human scope choice + human_feedback.md",
             "Required outputs: .prumo/prototypes/loop_XX/* + 02_prototype_log.md",
@@ -2164,18 +2228,23 @@ def cmd_status(ws, args):
     pending = _one_line_directive(ws, state, cfg)
     stage = state["stage"]
     path = " -> ".join(
-        f"[{s}]" if s == stage else s for s in STAGE_ORDER
+        f"[{stage_label(s)}]" if s == stage else stage_label(s) for s in STAGE_ORDER
     )
-    print(f"Loop:      {state['loop']}")
-    print(f"Stage:     {stage}")
-    print(f"Path:      {path}")
-    print(f"Bolt:      {state['bolt']}")
-    print(f"Round:     {state['proto_round']}")
-    print(f"Retries:   {state['retries']}/{cfg['max_retries']}")
-    print(f"Breaker:   {'TRIPPED' if state['circuit_broken'] else 'ok'}")
-    print(f"Spec hash: {short_hash}")
-    print(f"Pending:   {pending}")
-    print(f"Track live: {py_launcher()} .prumo/prumo.py dashboard")
+    rows = [
+        ("Run", f"{state['loop']:02d}"),
+        ("Stage", f"{stage_label(stage)} ({stage})" if stage_label(stage) != stage else stage),
+        ("Path", path),
+        ("Build pass", f"{state['bolt']:02d}"),
+        ("Prototype round", str(state["proto_round"])),
+        ("Attempt", f"{state['retries'] + 1} of {cfg.get('max_retries', 0) + 1}"),
+        ("Breaker", "TRIPPED" if state["circuit_broken"] else "ok"),
+        ("Spec hash", short_hash),
+        ("Pending", pending),
+        ("Track live", f"{py_launcher()} .prumo/prumo.py dashboard"),
+    ]
+    width = max(len(k) for k, _v in rows) + 1
+    for key, value in rows:
+        print(f"{(key + ':'):<{width}} {value}")
 
 
 def _suggest_gates(root):
@@ -2774,7 +2843,7 @@ def _question_purpose(ws, state):
         core_line = ""
     parts = []
     if goal:
-        parts.append(f"loop_{state['loop']:02d} cuts toward: {goal}")
+        parts.append(f"run {state['loop']:02d} cuts toward: {goal}")
     if serves:
         parts.append(f"it serves the core: {serves}")
     elif core_line:
@@ -2897,11 +2966,11 @@ def compute_question(ws, state, cfg):
             _north_star_seed_text(ws), "2", "Core Problem / Goal"
         )
         text = (
-            f"loop_{state['loop']:02d} exists to: {goal}. Is the seed ready to scan?"
+            f"run {state['loop']:02d} exists to: {goal}. Is the seed ready to scan?"
             if goal else "Is 00_seed.md filled in and ready to scan?"
         )
         opts = [
-            _opt("00_seed.md is ready", ready, "Start the SCAN stage.",
+            _opt("00_seed.md is ready", ready, "Start the Scan stage.",
                  _cmd_str("seed --approved-by {approver}")),
             _opt("Not yet", not ready, "Keep filling in 00_seed.md.", None),
         ]
@@ -2931,7 +3000,7 @@ def compute_question(ws, state, cfg):
             # parseable scope options the only lawful transition is rework,
             # so this is a defect report, not a choice.
             q = {
-                "text": f"loop_{state['loop']:02d} has no scope to choose: "
+                "text": f"run {state['loop']:02d} has no scope to choose: "
                         "01_sinais.md carries no parseable options (Section 4).",
                 "defect": "01_sinais.md Section 4 has no parseable scope options",
                 "purpose": _question_purpose(ws, state),
@@ -2945,8 +3014,8 @@ def compute_question(ws, state, cfg):
             return q, artifacts
         goal = _seed_scalar(_north_star_seed_text(ws), "2", "Core Problem / Goal")
         text = (
-            f"loop_{state['loop']:02d} cuts toward: {goal}. Which scope serves it?"
-            if goal else f"Which scope should loop_{state['loop']:02d} prototype?"
+            f"run {state['loop']:02d} cuts toward: {goal}. Which scope serves it?"
+            if goal else f"Which scope should run {state['loop']:02d} prototype?"
         )
         # Recommended option first, so a recommendation beyond the first
         # three candidates is never silently dropped.
@@ -3018,7 +3087,7 @@ def compute_question(ws, state, cfg):
         q = {"text": text,
              "purpose": _question_purpose(ws, state),
              "options": [
-                 _opt("Approve and freeze the spec", True, "Start BUILD (bolt 1).",
+                 _opt("Approve and freeze the spec", True, "Start the build (build pass 01).",
                       _cmd_str("approve-spec --approved-by {approver}")),
                  _opt("Send back for rework", False, "Return to the specifier with feedback.",
                       _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
@@ -3036,21 +3105,21 @@ def compute_question(ws, state, cfg):
         more = state["bolt"] < planned if planned else False
         if more:
             remaining = planned - state["bolt"]
-            text = (f"Bolt {state['bolt']:02d} passed gate and review; "
-                    f"{remaining} bolt(s) remain in the plan. What next?")
+            text = (f"Build pass {state['bolt']:02d} passed gate and review; "
+                    f"{remaining} build pass(es) remain in the plan. What next?")
         else:
-            text = (f"Bolt {state['bolt']:02d} passed gate and review; "
+            text = (f"Build pass {state['bolt']:02d} passed gate and review; "
                     "the build can be finished. What next?")
         opts = [
-            _opt("Next bolt", more, f"Move to bolt {state['bolt'] + 1:02d}.",
+            _opt("Next build pass", more, f"Move to build pass {state['bolt'] + 1:02d}.",
                  _cmd_str("next-bolt --approved-by {approver}")),
             _opt("Finish the build", not more, "Close production engineering and publish.",
                  _cmd_str("finish-build --approved-by {approver}")),
-            _opt("Steer with feedback", False, "Send the same bolt back with steering notes.",
+            _opt("Steer with feedback", False, "Send the same build pass back with steering notes.",
                  _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
             _opt("Amend the spec", False,
                  "Correct the frozen contract (an interface change, a missing helper file) "
-                 "before the next bolt commits to it. Re-freezes the spec; the amendment "
+                 "before the next build pass commits to it. Re-freezes the spec; the amendment "
                  "record is stamped into it and audited.",
                  _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
         ]
@@ -3067,13 +3136,13 @@ def compute_question(ws, state, cfg):
         # build_next_json), where a stale contract surfaces as a deadlocked
         # bolt. It is never the recommended option.
         art("04_spec.md")
-        q = {"text": f"Bolt {state['bolt']:02d} is in BUILD. If the frozen contract itself "
-                     "is wrong, amend it before the bolt continues.",
+        q = {"text": f"Build pass {state['bolt']:02d} is being built. If the frozen contract itself "
+                     "is wrong, amend it before the pass continues.",
              "options": [
                  _opt("Amend the spec", False,
-                      "Only when the bolt proved the contract wrong (a missing helper file, "
+                      "Only when the build pass proved the contract wrong (a missing helper file, "
                       "an interface that cannot work). Edit 04_spec.md first; this re-freezes "
-                      "it, audits the reason, and sends the bolt back to BUILD.",
+                      "it, audits the reason, and sends the pass back to the builder.",
                       _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
              ],
              "notes_flag": "--feedback"}
@@ -3083,14 +3152,14 @@ def compute_question(ws, state, cfg):
         art("07_release.md")
         outcome = _seed_scalar(_north_star_seed_text(ws), "7", "Observable Outcome")
         text = (
-            f"Confirming unlocks MEASURE against the loop's outcome: {outcome}. "
+            f"Confirming unlocks measuring against the run's outcome: {outcome}. "
             "Did the deploy happen?"
             if outcome else "Confirm the deploy happened?"
         )
         q = {"text": text,
              "purpose": _question_purpose(ws, state),
              "options": [
-                 _opt("Deploy confirmed", True, "Move to the MEASURE stage.",
+                 _opt("Deploy confirmed", True, "Move to the Measure stage.",
                       _cmd_str("confirm-deploy --tag \"{tag}\" --url \"{url}\" --approved-by {approver}")),
                  _opt("Send back for rework", False, "Return to the publisher with feedback.",
                       _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
@@ -3110,15 +3179,15 @@ def compute_question(ws, state, cfg):
             # No parseable candidates: the analyst's closure report is
             # defective, but the fork is still real — send it back, or
             # accept a candidate-less closure knowingly.
-            q = {"text": f"Close loop_{state['loop']:02d}: the analyst carried no "
-                         "next-loop candidates (09_next_loop.md Section 2).",
+            q = {"text": f"Close run {state['loop']:02d}: the analyst carried no "
+                         "candidates for the next run (09_next_loop.md Section 2).",
                  "purpose": _question_purpose(ws, state),
                  "options": [
                      _opt("Rework the analyst", True,
-                          "Send the closure report back so the next-loop candidates exist.",
+                          "Send the closure report back so the next-run candidates exist.",
                           _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
                      _opt("Archive and stop anyway", False,
-                          "Close the harness without next-loop candidates, knowingly.",
+                          "Close the harness without next-run candidates, knowingly.",
                           _cmd_str("close-loop --approved-by {approver}")),
                  ],
                  "notes_flag": "--feedback"}
@@ -3143,13 +3212,13 @@ def compute_question(ws, state, cfg):
             desc = " · ".join(bits)
             if letter == order[0] and rec_reason:
                 desc = f"Analyst recommends: {rec_reason} — {desc}" if desc else rec_reason
-            opts.append(_opt(f"Start the next loop with Candidate {letter}: {c['title']}",
+            opts.append(_opt(f"Start the next run with Candidate {letter}: {c['title']}",
                              letter == order[0], desc[:200],
                              _cmd_str(f"close-loop --next --candidate \"Candidate {letter}\" --approved-by {{approver}}")))
-        opts.append(_opt("Archive and stop", False, "Close the harness without a next loop.",
+        opts.append(_opt("Archive and stop", False, "Close the harness without a next run.",
                          _cmd_str("close-loop --approved-by {approver}")))
         opts.sort(key=lambda o: not o["recommended"])
-        q = {"text": f"Close loop_{state['loop']:02d}: archive and continue?",
+        q = {"text": f"Close run {state['loop']:02d}: archive and continue?",
              "purpose": _question_purpose(ws, state),
              "options": opts, "notes_flag": "--notes"}
         return q, artifacts
@@ -3188,6 +3257,10 @@ def _payload_context(ws, state, cfg):
         "circuit_broken": bool(state.get("circuit_broken")),
         "updated_at": state.get("updated_at", ""),
         "recent_events": events,
+        # The bearings line exactly as text mode prints it, so an orchestrator
+        # can relay human-readable context without re-composing it (or
+        # re-inventing the display aliases) itself.
+        "context_line": _context_line(state, cfg),
     }
 
 
@@ -3197,9 +3270,9 @@ def _breaker_question(ws, state):
         "text": "The circuit breaker tripped. How do you want to intervene?",
         "purpose": _question_purpose(ws, state),
         "options": [
-            _opt("Steer with feedback", True, "Clear the breaker and send the bolt back.",
+            _opt("Steer with feedback", True, "Clear the breaker and send the build pass back.",
                  _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
-            _opt("Reset the breaker", False, "Reset retries and retry as-is.",
+            _opt("Reset the breaker", False, "Reset the failure count and retry as-is.",
                  _cmd_str("reset-breaker --approved-by {approver}")),
         ],
         "notes_flag": "--feedback",
@@ -3316,7 +3389,7 @@ def _resolve_placeholders(cmd):
 
 def _format_question_text(q):
     """Render one WAIT_HUMAN question as the numbered text a human can act on."""
-    lines = [f"WAIT_HUMAN: {q.get('text', '')}"]
+    lines = [f"{directive_display('WAIT_HUMAN')}: {q.get('text', '')}"]
     purpose = (q.get("purpose") or "").strip()
     if purpose:
         lines.append(f"  why: {purpose}")
@@ -3352,7 +3425,7 @@ def _human_brief(stage, state):
                .replace("loop_XX", f"loop_{state['loop']:02d}")
                .replace("bolt_XX", f"bolt_{state['bolt']:02d}"))
     return (
-        f"DISPATCH_WORKER [{stage}] — you are the {role} for this step.\n"
+        f"{directive_display('DISPATCH_WORKER')} [{stage_label(stage)}] — you are the {role} for this step.\n"
         "\n"
         f"Write: {outputs}\n"
         f"Then run: {py_launcher()} .prumo/prumo.py advance\n"
@@ -3375,53 +3448,55 @@ def _one_line_directive(ws, state, cfg):
     if state.get("circuit_broken"):
         le = ws.artifact("last_error.txt")
         target = str(le.relative_to(ws.repo_root)) if le.exists() else "last_error.txt"
-        return f"CIRCUIT_BREAKER — see {target}"
+        return f"{directive_display('CIRCUIT_BREAKER')} — see {target}"
 
     if stage == "DONE":
-        return "DONE — the loop is complete and archived"
+        return "Done — the run is complete and archived"
 
     if stage == "GATE":
         blank_gates = _unconfigured_gates(cfg)
         blank_plugins = _unconfigured_plugins(cfg)
+        wh = directive_display("WAIT_HUMAN")
         if not cfg["gates"] or blank_gates or blank_plugins:
             if blank_gates:
-                return (f"WAIT_HUMAN — Configure gates in .prumo/config.json "
+                return (f"{wh} — Configure gates in .prumo/config.json "
                         f"(gate '{blank_gates[0]}' has no command)")
             if blank_plugins:
-                return (f"WAIT_HUMAN — Configure plugins in .prumo/config.json "
+                return (f"{wh} — Configure plugins in .prumo/config.json "
                         f"(plugin '{blank_plugins[0]}' has no command)")
-            return "WAIT_HUMAN — Configure gates in .prumo/config.json (gates list is empty)"
-        return f"RUN_LOCAL — run: {py_launcher()} .prumo/prumo.py gate"
+            return f"{wh} — Configure gates in .prumo/config.json (gates list is empty)"
+        return f"{directive_display('RUN_LOCAL')}: {py_launcher()} .prumo/prumo.py gate"
 
     if stage in WAIT_HUMAN_STAGES:
         q, _artifacts = compute_question(ws, state, cfg)
+        wh = directive_display("WAIT_HUMAN")
         if not q:
-            return "WAIT_HUMAN"
+            return wh
         rec = next((o for o in q.get("options") or [] if o.get("recommended")), None)
         cmd = _resolve_placeholders((rec or {}).get("command"))
         text = q.get("text", "")
-        return f"WAIT_HUMAN — {text} [recommended: {cmd}]" if cmd else f"WAIT_HUMAN — {text}"
+        return f"{wh} — {text} [recommended: {cmd}]" if cmd else f"{wh} — {text}"
 
     if stage in ROLE_OUTPUTS:
         if worker_runner_configured(cfg):
-            return f"RUN_LOCAL — run: {py_launcher()} .prumo/prumo.py run-worker"
-        return f"DISPATCH_WORKER [{stage}] — role {ROLE_OUTPUTS[stage][0]}"
+            return f"{directive_display('RUN_LOCAL')}: {py_launcher()} .prumo/prumo.py run-worker"
+        return f"{directive_display('DISPATCH_WORKER')} [{stage_label(stage)}] — role {ROLE_OUTPUTS[stage][0]}"
 
     return stage
 
 
 def _context_line(state, cfg):
     """One line of bearings above every WAIT_HUMAN question: where the human is."""
-    stage = state["stage"]
-    parts = [f"loop_{state['loop']:02d}"]
+    stage = state.get("stage", "?")
+    parts = [f"run {state.get('loop', 0):02d}"]
     if stage in STAGE_ORDER:
-        parts.append(f"{stage} (stage {STAGE_ORDER.index(stage) + 1}/{len(STAGE_ORDER)})")
+        parts.append(f"{stage_label(stage)} (stage {STAGE_ORDER.index(stage) + 1}/{len(STAGE_ORDER)})")
     else:
-        parts.append(stage)
-    parts.append(f"bolt {state['bolt']:02d}")
-    parts.append(f"retries {state['retries']}/{cfg.get('max_retries', 0)}")
+        parts.append(stage_label(stage))
+    parts.append(f"build pass {state.get('bolt', 0):02d}")
+    parts.append(attempt_str(state, cfg))
     if state.get("circuit_broken"):
-        parts.append("BREAKER TRIPPED")
+        parts.append("breaker tripped")
     return " · ".join(parts)
 
 
@@ -3431,7 +3506,7 @@ def _next_text(ws, state, cfg):
 
     if state.get("circuit_broken"):
         le = ws.artifact("last_error.txt")
-        msg = "CIRCUIT_BREAKER: consecutive failure limit reached."
+        msg = f"{directive_display('CIRCUIT_BREAKER')}: consecutive failure limit reached."
         if le.exists():
             msg += f" See {le.relative_to(ws.repo_root)}."
         return msg
@@ -3444,7 +3519,7 @@ def _next_text(ws, state, cfg):
         if q and q.get("phase") == "CORE_INTERVIEW":
             errors = q.get("missing_core_fields") or ["core.json and core.md are missing"]
             lines = [_context_line(state, cfg),
-                    "WAIT_HUMAN: Define the project core first (CORE_INTERVIEW)."]
+                    f"{directive_display('WAIT_HUMAN')}: Define the project core first (CORE_INTERVIEW)."]
             purpose = (q.get("purpose") or "").strip()
             if purpose:
                 lines.append(f"  why: {purpose}")
@@ -3465,25 +3540,26 @@ def _next_text(ws, state, cfg):
             ]
             return "\n".join(lines)
         body = _format_question_text(q) if q else (
-            "WAIT_HUMAN: Fill .prumo/artifacts/00_seed.md and run 'seed'")
+            f"{directive_display('WAIT_HUMAN')}: Fill .prumo/artifacts/00_seed.md and run 'seed'")
         return _context_line(state, cfg) + "\n" + body
 
     if stage in WAIT_HUMAN_STAGES:
         q, _artifacts = compute_question(ws, state, cfg)
-        body = _format_question_text(q) if q else f"WAIT_HUMAN: {stage}"
+        body = _format_question_text(q) if q else (
+            f"{directive_display('WAIT_HUMAN')}: {stage_label(stage)}")
         return _context_line(state, cfg) + "\n" + body
 
     if stage == "GATE":
-        return _one_line_directive(ws, state, cfg).replace("RUN_LOCAL — run: ", "RUN_LOCAL: ")
+        return _one_line_directive(ws, state, cfg)
 
     if stage == "DONE":
-        return "DONE"
+        return "Done"
 
     if stage in ROLE_OUTPUTS:
         if worker_runner_configured(cfg):
             # Mirror build_next_json: a configured headless runner makes the
             # worker dispatch a local command, not a sub-session dispatch.
-            return f"RUN_LOCAL: {py_launcher()} .prumo/prumo.py run-worker"
+            return f"{directive_display('RUN_LOCAL')}: {py_launcher()} .prumo/prumo.py run-worker"
         return (_human_brief(stage, state)
                 + "\n\n--- worker brief (verbatim) ---\n\n"
                 + dispatch_prompt(stage, state, cfg, ws))
@@ -3598,8 +3674,8 @@ def cmd_seed(ws, args):
     enter_stage(ws, state, "SCAN")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="seed", to="SCAN", approved_by=approver)
-    print("SEED -> SCAN")
-    emit_chained(ws, state, cfg, "SEED -> SCAN")
+    print(_trans_str("SEED", "SCAN"))
+    emit_chained(ws, state, cfg, _trans_str("SEED", "SCAN"))
 
 
 def cmd_choose(ws, args):
@@ -3642,8 +3718,8 @@ def cmd_choose(ws, args):
     enter_stage(ws, state, "PROTOTYPE")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="choose", option=letter, to="PROTOTYPE", approved_by=approver)
-    print(f"CHOOSE_SCOPE -> PROTOTYPE (Option {letter})")
-    emit_chained(ws, state, cfg, f"CHOOSE_SCOPE -> PROTOTYPE (Option {letter})")
+    print(_trans_str("CHOOSE_SCOPE", "PROTOTYPE", f"Option {letter}"))
+    emit_chained(ws, state, cfg, _trans_str("CHOOSE_SCOPE", "PROTOTYPE", f"Option {letter}"))
 
 
 def _append_proto_row(text, section, round_n, trigger, notes, ts):
@@ -3714,8 +3790,8 @@ def cmd_proto(ws, args):
         enter_stage(ws, state, "PROTOTYPE")
         save_state(ws, state)
         audit(ws, "TRANSITION", event="proto-refine", round=round_n, to="PROTOTYPE", approved_by=approver)
-        print(f"PROTO_CHECK -> PROTOTYPE (round {round_n})")
-        emit_chained(ws, state, cfg, f"PROTO_CHECK -> PROTOTYPE (round {round_n})")
+        print(_trans_str("PROTO_CHECK", "PROTOTYPE", f"round {round_n}"))
+        emit_chained(ws, state, cfg, _trans_str("PROTO_CHECK", "PROTOTYPE", f"round {round_n}"))
 
     elif action == "pivot":
         round_n = state["proto_round"]
@@ -3739,8 +3815,8 @@ def cmd_proto(ws, args):
         save_state(ws, state)
         audit(ws, "TRANSITION", event="proto-pivot", round=round_n, to="PROTOTYPE",
               archive=str(pivot_dest.relative_to(ws.repo_root)), approved_by=approver)
-        print(f"PROTO_CHECK -> PROTOTYPE (pivot, round {round_n})")
-        emit_chained(ws, state, cfg, f"PROTO_CHECK -> PROTOTYPE (pivot, round {round_n})")
+        print(_trans_str("PROTO_CHECK", "PROTOTYPE", f"pivot, round {round_n}"))
+        emit_chained(ws, state, cfg, _trans_str("PROTO_CHECK", "PROTOTYPE", f"pivot, round {round_n}"))
 
     else:  # lock
         text = set_field(text, "5", "Decision", "`LOCKED`")
@@ -3757,8 +3833,8 @@ def cmd_proto(ws, args):
         enter_stage(ws, state, "SPEC")
         save_state(ws, state)
         audit(ws, "TRANSITION", event="proto-lock", to="SPEC", approved_by=approver)
-        print("PROTO_CHECK -> SPEC")
-        emit_chained(ws, state, cfg, "PROTO_CHECK -> SPEC")
+        print(_trans_str("PROTO_CHECK", "SPEC"))
+        emit_chained(ws, state, cfg, _trans_str("PROTO_CHECK", "SPEC"))
 
 
 def cmd_approve_spec(ws, args):
@@ -3820,8 +3896,8 @@ def cmd_approve_spec(ws, args):
     save_state(ws, state)
     audit(ws, "SPEC_HASH", digest=digest)
     audit(ws, "TRANSITION", event="approve-spec", to="BUILD", bolt=1, approved_by=approver)
-    print(f"SPEC_APPROVAL -> BUILD (spec_hash={digest[:12]}...)")
-    emit_chained(ws, state, cfg, f"SPEC_APPROVAL -> BUILD (spec_hash={digest[:12]}...)")
+    print(_trans_str("SPEC_APPROVAL", "BUILD", f"spec_hash={digest[:12]}..."))
+    emit_chained(ws, state, cfg, _trans_str("SPEC_APPROVAL", "BUILD", f"spec_hash={digest[:12]}..."))
 
 
 # Stages where the frozen spec may be amended. BUILD and BOLT_CHECK are both
@@ -3931,7 +4007,7 @@ def cmd_amend_spec(ws, args):
     audit(ws, "SPEC_HASH", digest=digest)
     audit(ws, "TRANSITION", event="amend-spec", to="BUILD", bolt=bolt, approved_by=approver)
     print(f"amend-spec: spec_hash {old_hash[:12]}... -> {digest[:12]}... "
-          f"({stage} -> BUILD; the amended contract must pass GATE and blind REVIEW again)")
+          "— back to the builder; the amended contract must pass the gate and blind review again")
     emit_chained(ws, state, cfg,
                  f"amend-spec -> BUILD (spec_hash {old_hash[:12]}... -> {digest[:12]}...)")
 
@@ -3997,8 +4073,8 @@ def advance_state(ws, state):
         state["awaiting_human"] = True
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="CHOOSE_SCOPE")
-        print("SCAN -> CHOOSE_SCOPE")
-        emit_chained(ws, state, cfg, "SCAN -> CHOOSE_SCOPE")
+        print(_trans_str("SCAN", "CHOOSE_SCOPE"))
+        emit_chained(ws, state, cfg, _trans_str("SCAN", "CHOOSE_SCOPE"))
 
     elif stage == "PROTOTYPE":
         ok, msg = validate_artifact(ws, "02_prototype_log.md", loop, require_files=True)
@@ -4011,8 +4087,8 @@ def advance_state(ws, state):
         state["awaiting_human"] = True
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="PROTO_CHECK")
-        print("PROTOTYPE -> PROTO_CHECK")
-        emit_chained(ws, state, cfg, "PROTOTYPE -> PROTO_CHECK")
+        print(_trans_str("PROTOTYPE", "PROTO_CHECK"))
+        emit_chained(ws, state, cfg, _trans_str("PROTOTYPE", "PROTO_CHECK"))
 
     elif stage == "SPEC":
         ok1, m1 = validate_artifact(ws, "03_intent.md", loop)
@@ -4040,8 +4116,8 @@ def advance_state(ws, state):
         state["awaiting_human"] = True
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="SPEC_APPROVAL")
-        print("SPEC -> SPEC_APPROVAL")
-        emit_chained(ws, state, cfg, "SPEC -> SPEC_APPROVAL")
+        print(_trans_str("SPEC", "SPEC_APPROVAL"))
+        emit_chained(ws, state, cfg, _trans_str("SPEC", "SPEC_APPROVAL"))
 
     elif stage == "BUILD":
         ok, msg = validate_artifact(ws, "BOLT", loop, bolt=state["bolt"])
@@ -4054,8 +4130,8 @@ def advance_state(ws, state):
         state["awaiting_human"] = False
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="GATE")
-        print("BUILD -> GATE")
-        emit_chained(ws, state, cfg, "BUILD -> GATE")
+        print(_trans_str("BUILD", "GATE"))
+        emit_chained(ws, state, cfg, _trans_str("BUILD", "GATE"))
 
     elif stage == "REVIEW":
         review_path = ws.artifact("06_review.md")
@@ -4076,8 +4152,8 @@ def advance_state(ws, state):
             state["awaiting_human"] = True
             save_state(ws, state)
             audit(ws, "TRANSITION", event="advance", to="BOLT_CHECK", review="APPROVED")
-            print("REVIEW -> BOLT_CHECK (APPROVED)")
-            emit_chained(ws, state, cfg, "REVIEW -> BOLT_CHECK (APPROVED)")
+            print(_trans_str("REVIEW", "BOLT_CHECK", "APPROVED"))
+            emit_chained(ws, state, cfg, _trans_str("REVIEW", "BOLT_CHECK", "APPROVED"))
         elif first.startswith("STATUS: BLOCKED"):
             unseal_on_exit(ws, state)
             with open(review_path, "r", encoding="utf-8") as fh:
@@ -4100,8 +4176,8 @@ def advance_state(ws, state):
         state["awaiting_human"] = True
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="DEPLOY_CONFIRM")
-        print("PUBLISH -> DEPLOY_CONFIRM")
-        emit_chained(ws, state, cfg, "PUBLISH -> DEPLOY_CONFIRM")
+        print(_trans_str("PUBLISH", "DEPLOY_CONFIRM"))
+        emit_chained(ws, state, cfg, _trans_str("PUBLISH", "DEPLOY_CONFIRM"))
 
     elif stage == "MEASURE":
         ok1, m1 = validate_artifact(ws, "08_medicoes.md", loop)
@@ -4123,8 +4199,8 @@ def advance_state(ws, state):
         state["awaiting_human"] = True
         save_state(ws, state)
         audit(ws, "TRANSITION", event="advance", to="CLOSE_LOOP")
-        print("MEASURE -> CLOSE_LOOP")
-        emit_chained(ws, state, cfg, "MEASURE -> CLOSE_LOOP")
+        print(_trans_str("MEASURE", "CLOSE_LOOP"))
+        emit_chained(ws, state, cfg, _trans_str("MEASURE", "CLOSE_LOOP"))
 
 
 def cmd_run_worker(ws, args):
@@ -4279,12 +4355,12 @@ def _handle_failure(ws, state, reason, exit_code, advance=False):
         state["circuit_broken"] = True
         save_state(ws, state)
         audit(ws, "CIRCUIT_BREAKER", reason=reason, retries=state["retries"])
-        print(f"CIRCUIT_BREAKER tripped after {state['retries']} failures ({reason})")
+        print(f"Circuit breaker tripped after {state['retries']} failures ({reason})")
     else:
         enter_stage(ws, state, "BUILD")
         save_state(ws, state)
         audit(ws, "TRANSITION", event="fail", to="BUILD", retries=state["retries"], reason=reason)
-        print(f"Routed to BUILD (retries={state['retries']}/{cfg['max_retries']})")
+        print(f"Routed back to the builder (attempt {state['retries'] + 1} of {cfg['max_retries'] + 1})")
     if not advance:
         sys.exit(exit_code)
 
@@ -4694,8 +4770,8 @@ def cmd_gate(ws, args):
         save_state(ws, state)
         audit(ws, "SEAL", files=",".join(e["path"] for e in state["sealed_files"]))
         audit(ws, "TRANSITION", event="gate-pass", to="REVIEW")
-        print(f"GATE -> REVIEW (PASS) [{sealed} file(s) sealed for blind review]")
-        emit_chained(ws, state, cfg, f"GATE -> REVIEW (PASS) [{sealed} file(s) sealed for blind review]")
+        print(_trans_str("GATE", "REVIEW", f"PASS, {sealed} file(s) sealed for blind review"))
+        emit_chained(ws, state, cfg, _trans_str("GATE", "REVIEW", f"PASS, {sealed} file(s) sealed for blind review"))
         return
 
     # FAIL
@@ -4923,8 +4999,8 @@ def cmd_next_bolt(ws, args):
     enter_stage(ws, state, "BUILD")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="next-bolt", to="BUILD", bolt=state["bolt"], approved_by=approver)
-    print(f"BOLT_CHECK -> BUILD (bolt {state['bolt']})")
-    emit_chained(ws, state, cfg, f"BOLT_CHECK -> BUILD (bolt {state['bolt']})")
+    print(_trans_str("BOLT_CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
+    emit_chained(ws, state, cfg, _trans_str("BOLT_CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
 
 
 def cmd_steer(ws, args):
@@ -4962,8 +5038,8 @@ def cmd_steer(ws, args):
     enter_stage(ws, state, "BUILD")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="steer", to="BUILD", breaker_cleared=breaker_was_tripped, approved_by=approver)
-    print("steer -> BUILD (human_feedback.md written)")
-    emit_chained(ws, state, cfg, "steer -> BUILD (human_feedback.md written)")
+    print("steer -> Build (human_feedback.md written)")
+    emit_chained(ws, state, cfg, "steer -> Build (human_feedback.md written)")
 
 
 def cmd_finish_build(ws, args):
@@ -4990,8 +5066,8 @@ def cmd_finish_build(ws, args):
     enter_stage(ws, state, "PUBLISH")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="finish-build", to="PUBLISH", approved_by=approver)
-    print("BOLT_CHECK -> PUBLISH")
-    emit_chained(ws, state, cfg, "BOLT_CHECK -> PUBLISH")
+    print(_trans_str("BOLT_CHECK", "PUBLISH"))
+    emit_chained(ws, state, cfg, _trans_str("BOLT_CHECK", "PUBLISH"))
 
 
 def cmd_reset_breaker(ws, args):
@@ -5008,8 +5084,8 @@ def cmd_reset_breaker(ws, args):
     enter_stage(ws, state, "BUILD")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="reset-breaker", to="BUILD", approved_by=approver)
-    print("reset-breaker -> BUILD (last_error.txt kept)")
-    emit_chained(ws, state, cfg, "reset-breaker -> BUILD (last_error.txt kept)")
+    print("reset-breaker -> Build (last_error.txt kept)")
+    emit_chained(ws, state, cfg, "reset-breaker -> Build (last_error.txt kept)")
 
 
 REWORK_ROUTES = {
@@ -5043,9 +5119,9 @@ def cmd_rework(ws, args):
     enter_stage(ws, state, target)
     save_state(ws, state)
     audit(ws, "TRANSITION", event="rework", to=target, approved_by=approver)
-    print(f"{stage} -> {target} (rework: rewrite {outputs} incorporating human_feedback.md)")
+    print(f"{stage_label(stage)} -> {stage_label(target)} (rework: rewrite {outputs} incorporating human_feedback.md)")
     emit_chained(ws, state, cfg,
-                 f"{stage} -> {target} (rework: rewrite {outputs} incorporating human_feedback.md)")
+                 f"{stage_label(stage)} -> {stage_label(target)} (rework: rewrite {outputs} incorporating human_feedback.md)")
 
 
 def cmd_confirm_deploy(ws, args):
@@ -5077,8 +5153,8 @@ def cmd_confirm_deploy(ws, args):
     enter_stage(ws, state, "MEASURE")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="confirm-deploy", to="MEASURE", approved_by=approver)
-    print("DEPLOY_CONFIRM -> MEASURE")
-    emit_chained(ws, state, cfg, "DEPLOY_CONFIRM -> MEASURE")
+    print(_trans_str("DEPLOY_CONFIRM", "MEASURE"))
+    emit_chained(ws, state, cfg, _trans_str("DEPLOY_CONFIRM", "MEASURE"))
 
 
 def cmd_close_loop(ws, args):
@@ -5184,14 +5260,14 @@ def cmd_close_loop(ws, args):
         seed_artifacts(ws, state["loop"])
         ws.proto_dir(state["loop"]).mkdir(parents=True, exist_ok=True)
         audit(ws, "TRANSITION", event="close-loop-next", to="SEED", loop=state["loop"], approved_by=approver)
-        print(f"CLOSE_LOOP -> SEED (loop {state['loop']})")
-        emit_chained(ws, state, cfg, f"CLOSE_LOOP -> SEED (loop {state['loop']})")
+        print(_trans_str("CLOSE_LOOP", "SEED", f"run {state['loop']:02d}"))
+        emit_chained(ws, state, cfg, _trans_str("CLOSE_LOOP", "SEED", f"run {state['loop']:02d}"))
     else:
         state["stage"] = "DONE"
         save_state(ws, state)
         audit(ws, "TRANSITION", event="close-loop", to="DONE", approved_by=approver)
-        print("CLOSE_LOOP -> DONE")
-        emit_chained(ws, state, cfg, "CLOSE_LOOP -> DONE")
+        print(_trans_str("CLOSE_LOOP", "DONE"))
+        emit_chained(ws, state, cfg, _trans_str("CLOSE_LOOP", "DONE"))
 
 
 # --------------------------------------------------------------------------- #
@@ -5269,13 +5345,13 @@ _AUDIT_ROW_EVENTS = {
     "approve-spec": "Spec approved and frozen — build begins",
     "amend-spec": "Spec amended mid-build",
     "gate-pass": "Gate passed — review begins",
-    "next-bolt": "Next bolt",
-    "steer": "Bolt steered with feedback",
+    "next-bolt": "Next build pass",
+    "steer": "Build pass steered with feedback",
     "finish-build": "Build finished — publishing",
     "confirm-deploy": "Deploy confirmed — measuring begins",
     "rework": "Sent back for rework",
-    "close-loop": "Loop closed",
-    "close-loop-next": "Loop closed — next loop started",
+    "close-loop": "Run closed",
+    "close-loop-next": "Run closed — next run started",
     "advance": "Worker output accepted",
     "reset-breaker": "Circuit breaker reset",
     "fail": "Attempt failed",
@@ -5411,11 +5487,11 @@ def _render_dashboard(ws):
     breaker = bool(state.get("circuit_broken"))
 
     # header ------------------------------------------------------------
-    badges = [f'<span class="badge loop">loop_{loop:02d}</span>']
+    badges = [f'<span class="badge loop">run {loop:02d}</span>']
     if breaker:
         badges.append('<span class="badge breaker">circuit breaker tripped</span>')
     if stage == "DONE":
-        badges.append('<span class="badge done">loop complete</span>')
+        badges.append('<span class="badge done">run complete</span>')
     body = [
         f"<h1>Prumo — {esc(str(cfg.get('project_name') or 'project'))}</h1>",
         f"<p class=\"sub\">{' '.join(badges)}</p>",
@@ -5434,19 +5510,23 @@ def _render_dashboard(ws):
             cls.append("current")
         elif cur_idx >= 0 and i < cur_idx:
             cls.append("done")
-        chips.append(f'<span class="{" ".join(c for c in cls if c)}">{esc(s)}</span>')
-    body += ["<h2>Where the loop is</h2>",
+        chips.append(f'<span class="{" ".join(c for c in cls if c)}">{esc(stage_label(s))}</span>')
+    body += ["<h2>Where the run is</h2>",
              '<div class="path">' + "\n".join(chips) + "</div>",
              '<p class="sub">◎ human checkpoints · ▸ worker stages '
              '· ⚙ local gate</p>']
 
     # key facts ------------------------------------------------------------
     spec_hash = str(state.get("spec_hash", ""))[:12] or "none"
+    try:
+        max_r = int(cfg.get("max_retries", 0))
+    except (TypeError, ValueError):
+        max_r = 0
     facts = [
-        ("stage", f"{stage} ({cur_idx + 1}/{len(STAGE_ORDER)})" if cur_idx >= 0 else stage),
-        ("bolt", f"{state.get('bolt', 0):02d}"),
+        ("stage", f"{stage_label(stage)} ({cur_idx + 1}/{len(STAGE_ORDER)})" if cur_idx >= 0 else stage_label(stage)),
+        ("build pass", f"{state.get('bolt', 0):02d}"),
         ("prototype round", str(state.get("proto_round", 0))),
-        ("retries", f"{state.get('retries', 0)}/{cfg.get('max_retries', '?')}"),
+        ("attempt", f"{state.get('retries', 0) + 1} of {max_r + 1}"),
         ("circuit breaker", "TRIPPED" if breaker else "ok"),
         ("spec hash", spec_hash),
     ]
@@ -5471,7 +5551,7 @@ def _render_dashboard(ws):
     if scope:
         lines.append(f"<p class=\"sub\">selected scope: {esc(scope)}</p>")
     if lines:
-        body += ["<h2>This loop is cutting toward</h2>"] + lines
+        body += ["<h2>This run is cutting toward</h2>"] + lines
 
     # current question ------------------------------------------------------
     q = _dashboard_question(ws, state, cfg)
@@ -5508,10 +5588,16 @@ def _render_dashboard(ws):
         for row in rows:
             meta_bits = []
             kv = row["meta"]
-            for key in ("approved_by", "option", "variant", "reason",
-                        "round", "bolt", "to", "loop"):
+            key_labels = {"approved_by": "approved by", "option": "option",
+                          "variant": "variant", "reason": "reason",
+                          "round": "prototype round", "bolt": "build pass",
+                          "to": "to", "loop": "run"}
+            for key, label in key_labels.items():
                 if kv.get(key):
-                    meta_bits.append(f"{key}={esc(kv[key])}")
+                    value = kv[key]
+                    if key == "to":
+                        value = stage_label(value)
+                    meta_bits.append(f"{label}: {esc(str(value))}")
             meta = " · ".join(meta_bits)
             trs.append(
                 f"<tr><td class=\"when\">{esc(row['when'])}</td>"
@@ -5637,9 +5723,9 @@ def build_parser():
         help="Kill the worker after this many seconds (default: gate_timeout_sec, else 1800). A timeout is a failure.",
     )
     s = chain_json(sub.add_parser("gate", help="Run spec hash check, gates, and plugins."))
-    s = chain_json(sub.add_parser("seed", help="SEED -> SCAN."))
+    s = chain_json(sub.add_parser("seed", help=_trans_str("SEED", "SCAN") + "."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("choose", help="CHOOSE_SCOPE -> PROTOTYPE."))
+    s = chain_json(sub.add_parser("choose", help=_trans_str("CHOOSE_SCOPE", "PROTOTYPE") + "."))
     s.add_argument("--option", required=True)
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
@@ -5648,7 +5734,7 @@ def build_parser():
     s.add_argument("--variant", default="")
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("approve-spec", help="SPEC_APPROVAL -> BUILD."))
+    s = chain_json(sub.add_parser("approve-spec", help=_trans_str("SPEC_APPROVAL", "BUILD") + "."))
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser(
@@ -5656,14 +5742,14 @@ def build_parser():
         help="Amend the frozen spec mid-build (re-freezes it; the bolt must gate and review again)."))
     s.add_argument("--reason", default="", help="Why the frozen contract must change.")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("next-bolt", help="BOLT_CHECK -> BUILD (bolt+1)."))
+    s = chain_json(sub.add_parser("next-bolt", help=_trans_str("BOLT_CHECK", "BUILD") + " (next build pass)."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("steer", help="Write human_feedback.md -> BUILD."))
     s.add_argument("--feedback", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("finish-build", help="BOLT_CHECK -> PUBLISH."))
+    s = chain_json(sub.add_parser("finish-build", help=_trans_str("BOLT_CHECK", "PUBLISH") + "."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("confirm-deploy", help="DEPLOY_CONFIRM -> MEASURE."))
+    s = chain_json(sub.add_parser("confirm-deploy", help=_trans_str("DEPLOY_CONFIRM", "MEASURE") + "."))
     s.add_argument("--tag", default="")
     s.add_argument("--url", default="")
     s.add_argument("--notes", default="")

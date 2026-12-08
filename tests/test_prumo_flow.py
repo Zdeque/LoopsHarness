@@ -671,7 +671,7 @@ class TestLoopsFlow(PrumoTestCase):
         self.assertEqual(state["stage"], "BUILD")
         # next prints CIRCUIT_BREAKER
         r = self.run_cmd("next")
-        self.assertTrue(r.stdout.startswith("CIRCUIT_BREAKER"), f"expected CIRCUIT_BREAKER, got: {r.stdout!r}")
+        self.assertTrue(r.stdout.startswith("Circuit breaker tripped (CIRCUIT_BREAKER)"), f"expected the breaker, got: {r.stdout!r}")
         # reset-breaker (next above already polled the tripped state)
         self.must("reset-breaker")
         state = load_state(self.target)
@@ -680,7 +680,7 @@ class TestLoopsFlow(PrumoTestCase):
         self.assertEqual(state["retries"], 0)
         # next starts with DISPATCH_WORKER
         r = self.run_cmd("next")
-        self.assertTrue(r.stdout.startswith("DISPATCH_WORKER"), f"expected DISPATCH_WORKER, got: {r.stdout!r}")
+        self.assertTrue(r.stdout.startswith("Worker needed (DISPATCH_WORKER)"), f"expected a worker dispatch, got: {r.stdout!r}")
 
     def test_blind_review_blocked_routes_to_build(self):
         self.goto_build()
@@ -711,12 +711,12 @@ class TestLoopsFlow(PrumoTestCase):
         lines = r.stdout.splitlines()
         self.assertEqual(
             lines[0],
-            "loop_01 · SEED (stage 1/16) · bolt 01 · retries 0/2",
+            "run 01 · Seed (stage 1/16) · build pass 01 · attempt 1 of 3",
             f"expected the bearings line first, got: {lines[0] if lines else ''!r}",
         )
         self.assertEqual(
             lines[1],
-            "WAIT_HUMAN: Define the project core first (CORE_INTERVIEW).",
+            "Decision needed (WAIT_HUMAN): Define the project core first (CORE_INTERVIEW).",
             f"expected the core interview second, got: {lines[1:2]!r}",
         )
         self.assertIn("core --init", r.stdout)
@@ -772,7 +772,7 @@ class TestLoopsFlow(PrumoTestCase):
             "history/loop_02/ must exist after the second close-loop",
         )
         r = self.run_cmd("next")
-        self.assertIn("DONE", r.stdout)
+        self.assertIn("Done", r.stdout)
 
     def test_next_json_at_wait_human_stages(self):
         def check_json(r, stage_name):
@@ -1033,7 +1033,7 @@ class TestChainedDirectives(PrumoTestCase):
         self.fill_seed()
         r = self.must("seed", "--json")
         head, payload = self.assert_chained(r, "seed", "DISPATCH_WORKER")
-        self.assertEqual(head, "SEED -> SCAN")
+        self.assertEqual(head, "Seed -> Scan")
         self.assertEqual(payload["stage"], "SCAN")
         self.assertEqual(payload["role"], "scanner")
         self.assertIn("DISPATCH_WORKER [SCAN]", payload["prompt"])
@@ -1047,7 +1047,7 @@ class TestChainedDirectives(PrumoTestCase):
         # SCAN -> CHOOSE_SCOPE
         self.fill_sinais()
         head, payload = self.assert_chained(self.must("advance", "--json"), "advance/SCAN", "WAIT_HUMAN")
-        self.assertEqual(head, "SCAN -> CHOOSE_SCOPE")
+        self.assertEqual(head, "Scan -> Choose scope")
         # PROTOTYPE -> PROTO_CHECK
         self.assert_chained(self.must("choose", "--option", "A", "--json"), "choose")
         self.fill_prototype_log()
@@ -1076,14 +1076,14 @@ class TestChainedDirectives(PrumoTestCase):
         self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("choose", "--option", "A", "--json"), "choose", "DISPATCH_WORKER")
-        self.assertEqual(head, "CHOOSE_SCOPE -> PROTOTYPE (Option A)")
+        self.assertEqual(head, "Choose scope -> Prototype (Option A)")
         self.assertEqual(payload["role"], "prototyper")
         self.fill_prototype_log()
         self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("proto", "--action", "lock", "--variant", "Variant A", "--json"),
             "proto lock", "DISPATCH_WORKER")
-        self.assertEqual(head, "PROTO_CHECK -> SPEC")
+        self.assertEqual(head, "Prototype check -> Spec")
         self.assertEqual(payload["role"], "specifier")
 
     def test_approve_spec_chains_build_dispatch(self):
@@ -1093,7 +1093,7 @@ class TestChainedDirectives(PrumoTestCase):
         write_state_polled(self.target, state)
         head, payload = self.assert_chained(
             self.must("approve-spec", "--json"), "approve-spec", "DISPATCH_WORKER")
-        self.assertTrue(head.startswith("SPEC_APPROVAL -> BUILD"))
+        self.assertTrue(head.startswith("Spec approval -> Build"))
         self.assertEqual(payload["stage"], "BUILD")
         self.assertEqual(payload["role"], "builder")
 
@@ -1103,13 +1103,13 @@ class TestChainedDirectives(PrumoTestCase):
         head, payload = self.assert_chained(self.must("gate", "--json"), "gate", "DISPATCH_WORKER")
         # Session 10: the confirmation names how many files were sealed for
         # blind review (05_evidence.md + bolts/bolt_01.md).
-        self.assertEqual(head, "GATE -> REVIEW (PASS) [2 file(s) sealed for blind review]")
+        self.assertEqual(head, "Gate -> Review (PASS, 2 file(s) sealed for blind review)")
         self.assertEqual(payload["role"], "reviewer")
         self.fill_review("APPROVED")
         self.assert_chained(self.must("advance", "--json"), "advance")
         self.commit_all("bolt1")
         head, payload = self.assert_chained(self.must("next-bolt", "--json"), "next-bolt", "DISPATCH_WORKER")
-        self.assertEqual(head, "BOLT_CHECK -> BUILD (bolt 2)")
+        self.assertEqual(head, "Build pass check -> Build (build pass 02)")
         self.assertEqual(payload["bolt"], 2)
         self.assertEqual(payload["role"], "builder")
         # steer is also a BUILD-stage command (from BOLT_CHECK)
@@ -1117,7 +1117,7 @@ class TestChainedDirectives(PrumoTestCase):
         state["stage"] = "BOLT_CHECK"
         write_state_polled(self.target, state)
         head, payload = self.assert_chained(self.must("steer", "--feedback", "x", "--json"), "steer")
-        self.assertEqual(head, "steer -> BUILD (human_feedback.md written)")
+        self.assertEqual(head, "steer -> Build (human_feedback.md written)")
         self.assertEqual(payload["stage"], "BUILD")
 
     def test_tail_commands_chain(self):
@@ -1134,7 +1134,7 @@ class TestChainedDirectives(PrumoTestCase):
         self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("rework", "--feedback", "thin release notes", "--json"), "rework", "DISPATCH_WORKER")
-        self.assertTrue(head.startswith("DEPLOY_CONFIRM -> PUBLISH (rework:"))
+        self.assertTrue(head.startswith("Deploy confirm -> Publish (rework:"))
         self.fill_release()
         self.assert_chained(self.must("advance", "--json"), "advance")
         self.assert_chained(self.must("confirm-deploy", "--tag", "v1", "--json"),
@@ -1143,7 +1143,7 @@ class TestChainedDirectives(PrumoTestCase):
         self.fill_next_loop()
         self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(self.must("close-loop", "--json"), "close-loop", "DONE")
-        self.assertEqual(head, "CLOSE_LOOP -> DONE")
+        self.assertEqual(head, "Close run -> Done")
 
     def test_close_loop_next_chains_seed_question(self):
         self.goto_build()
@@ -1160,7 +1160,7 @@ class TestChainedDirectives(PrumoTestCase):
         self.assert_chained(self.must("advance", "--json"), "advance")
         head, payload = self.assert_chained(
             self.must("close-loop", "--next", "--json"), "close-loop --next", "WAIT_HUMAN")
-        self.assertEqual(head, "CLOSE_LOOP -> SEED (loop 2)")
+        self.assertEqual(head, "Close run -> Seed (run 02)")
         self.assertEqual(payload["loop"], 2)
         self.assertIsNotNone(payload["question"])
 
@@ -1184,21 +1184,21 @@ class TestChainedDirectives(PrumoTestCase):
         self.must("next")
         head, payload = self.assert_chained(
             self.must("reset-breaker", "--json"), "reset-breaker", "DISPATCH_WORKER")
-        self.assertEqual(head, "reset-breaker -> BUILD (last_error.txt kept)")
+        self.assertEqual(head, "reset-breaker -> Build (last_error.txt kept)")
         self.assertEqual(payload["stage"], "BUILD")
 
     def test_text_mode_keeps_confirmation_and_shows_next_step(self):
         self.fill_seed()
         r = self.must_mutate("seed")
         head, next_line = self.assert_text_chained(r, "seed")
-        self.assertEqual(head, "SEED -> SCAN")
-        self.assertEqual(next_line, "Next: DISPATCH_WORKER [SCAN] — role scanner")
+        self.assertEqual(head, "Seed -> Scan")
+        self.assertEqual(next_line, "Next: Worker needed (DISPATCH_WORKER) [Scan] — role scanner")
         # a WAIT_HUMAN next step names the recommended command
         self.fill_sinais()
         r = self.must_mutate("advance")
         head, next_line = self.assert_text_chained(r, "advance")
-        self.assertEqual(head, "SCAN -> CHOOSE_SCOPE")
-        self.assertTrue(next_line.startswith("Next: WAIT_HUMAN — "), next_line)
+        self.assertEqual(head, "Scan -> Choose scope")
+        self.assertTrue(next_line.startswith("Next: Decision needed (WAIT_HUMAN) — "), next_line)
         self.assertIn("choose --option A", next_line)
         # a RUN_LOCAL next step names the command to run
         self.must_mutate("choose", "--option", "A")
@@ -1211,9 +1211,9 @@ class TestChainedDirectives(PrumoTestCase):
         self.must_mutate("approve-spec")
         self.fill_bolt(1)
         head, next_line = self.assert_text_chained(self.must_mutate("advance"), "advance/BUILD")
-        self.assertEqual(head, "BUILD -> GATE")
+        self.assertEqual(head, "Build -> Gate")
         self.assertIn("gate", next_line)
-        self.assertTrue(next_line.startswith("Next: RUN_LOCAL — "), next_line)
+        self.assertTrue(next_line.startswith("Next: Run locally (RUN_LOCAL): "), next_line)
 
     def test_gate_failure_prints_no_chained_directive(self):
         """A gate that cannot run (exit 4) must not chain anything."""
@@ -1364,7 +1364,7 @@ class TestChainedDirectiveTotality(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 prumo_core.emit_chained(self.ws, state, cfg, "done")
-            self.assertIn("Next: DONE", buf.getvalue())
+            self.assertIn("Next: Done", buf.getvalue())
         finally:
             prumo_core._ARGS = old_args
 
@@ -1395,7 +1395,7 @@ class TestChainedDirectiveTotalityInFlow(PrumoTestCase):
             cwd=self.target, capture_output=True, text=True, env=env,
         )
         self.assertEqual(r.returncode, 0, f"seed must still succeed:\n{r.stdout}\n{r.stderr}")
-        self.assertIn("SEED -> SCAN", r.stdout)
+        self.assertIn("Seed -> Scan", r.stdout)
         self.assertEqual(load_state(self.target)["stage"], "SCAN")
 
 
@@ -1544,7 +1544,7 @@ class TestStateVersioning(PrumoTestCase):
         self.fill_seed()
         self.must("next")
         r = self.must("seed")  # no --json: the human got the next step in text
-        self.assertIn("Next: DISPATCH_WORKER [SCAN]", r.stdout)
+        self.assertIn("Next: Worker needed (DISPATCH_WORKER) [Scan]", r.stdout)
         version, polled = self.versions()
         self.assertEqual((version, polled), (version, version),
                          "a printed directive must record the poll")
@@ -1636,12 +1636,12 @@ class TestStateVersioning(PrumoTestCase):
         self.fill_seed()
         self.must("next")
         r = self.must("seed", "--json")
-        self.assertIn("SEED -> SCAN", r.stdout)
+        self.assertIn("Seed -> Scan", r.stdout)
         version, polled = self.versions()
         self.assertEqual(polled, version, "a chained directive must record the poll")
         self.fill_sinais()
         r = self.must("advance", "--json")  # no `next` in between
-        self.assertIn("SCAN -> CHOOSE_SCOPE", r.stdout)
+        self.assertIn("Scan -> Choose scope", r.stdout)
 
     def test_whole_loop_chains_without_extra_polls(self):
         """From one poll, --json carries the loop: nothing goes stale."""
@@ -1951,7 +1951,7 @@ class TestBlindReviewSealing(SealingCase):
         self.assertEqual(state["stage"], "BUILD")
         self.assert_unsealed(state, before)
         r = self.run_cmd("next")
-        self.assertTrue(r.stdout.startswith("CIRCUIT_BREAKER"), r.stdout)
+        self.assertTrue(r.stdout.startswith("Circuit breaker tripped (CIRCUIT_BREAKER)"), r.stdout)
 
     def test_unseal_on_steer_from_tripped_review(self):
         cfg_path = self.target / ".prumo" / "config.json"

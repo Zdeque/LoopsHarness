@@ -92,6 +92,11 @@ REVIEW      fresh worker audits the diff against the spec, blind
 BOLT_CHECK  you pick: next bolt, steer, or finish
 ```
 
+The machine's tokens (`bolt`, `loop`, `WAIT_HUMAN`, the stage names) are the
+contract you see here and in `--json`; the human-facing text and the dashboard
+speak friendlier names for the same things — a bolt is a **build pass**, a loop
+is a **run**, retries count as **attempts**, `WAIT_HUMAN` is **Decision needed**.
+
 ## The core (the part you write once)
 
 Before loop one, Prumo interviews you and saves the answers in `.prumo/core.json` and `.prumo/core.md`:

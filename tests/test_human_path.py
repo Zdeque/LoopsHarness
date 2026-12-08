@@ -135,8 +135,8 @@ class HumanPathTest(unittest.TestCase):
         r = self.run_cmd("next")
         self.assertTrue(
             r.stdout.startswith(
-                "loop_01 · SEED (stage 1/16) · bolt 01 · retries 0/2\n"
-                "WAIT_HUMAN: Define the project core first"
+                "run 01 · Seed (stage 1/16) · build pass 01 · attempt 1 of 3\n"
+                "Decision needed (WAIT_HUMAN): Define the project core first"
             ),
             r.stdout,
         )
@@ -177,7 +177,7 @@ class HumanPathTest(unittest.TestCase):
 
         # W2: `seed` prints the next step; `advance` runs immediately after it.
         r = self.run_cmd("seed")
-        self.assertEqual(self.next_line(r), "Next: DISPATCH_WORKER [SCAN] — role scanner")
+        self.assertEqual(self.next_line(r), "Next: Worker needed (DISPATCH_WORKER) [Scan] — role scanner")
 
         # W4: the text next names the role, the file, and the advance command.
         r = self.run_cmd("next")
@@ -187,7 +187,7 @@ class HumanPathTest(unittest.TestCase):
 
         self.fill_sinais()
         r = self.run_cmd("advance")  # no poll since `seed` printed the directive
-        self.assertTrue(self.next_line(r).startswith("Next: WAIT_HUMAN — "), r.stdout)
+        self.assertTrue(self.next_line(r).startswith("Next: Decision needed (WAIT_HUMAN) — "), r.stdout)
 
         # L13: the choose question lists the real options.
         r = self.run_cmd("next")
@@ -196,30 +196,30 @@ class HumanPathTest(unittest.TestCase):
 
         r = self.run_cmd("choose", "--option", "A")
         self.assertEqual(self.next_line(r),
-                         "Next: DISPATCH_WORKER [PROTOTYPE] — role prototyper")
+                         "Next: Worker needed (DISPATCH_WORKER) [Prototype] — role prototyper")
 
         self.fill_prototype()
         r = self.run_cmd("advance")
-        self.assertTrue(self.next_line(r).startswith("Next: WAIT_HUMAN — "), r.stdout)
+        self.assertTrue(self.next_line(r).startswith("Next: Decision needed (WAIT_HUMAN) — "), r.stdout)
 
         r = self.run_cmd("proto", "--action", "lock", "--variant", "Variant A")
         self.assertEqual(self.next_line(r),
-                         "Next: DISPATCH_WORKER [SPEC] — role specifier")
+                         "Next: Worker needed (DISPATCH_WORKER) [Spec] — role specifier")
 
         self.fill_spec()
         r = self.run_cmd("advance")
-        self.assertTrue(self.next_line(r).startswith("Next: WAIT_HUMAN — "), r.stdout)
+        self.assertTrue(self.next_line(r).startswith("Next: Decision needed (WAIT_HUMAN) — "), r.stdout)
 
         r = self.run_cmd("approve-spec")
         self.assertEqual(self.next_line(r),
-                         "Next: DISPATCH_WORKER [BUILD] — role builder")
+                         "Next: Worker needed (DISPATCH_WORKER) [Build] — role builder")
 
         self.fill_build()
         r = self.run_cmd("advance")
         # W3: GATE must name the unconfigured gate, not print a bare WAIT_HUMAN.
         self.assertEqual(
             self.next_line(r),
-            "Next: WAIT_HUMAN — Configure gates in .prumo/config.json "
+            "Next: Decision needed (WAIT_HUMAN) — Configure gates in .prumo/config.json "
             "(gate 'Lint' has no command)",
         )
 
@@ -233,16 +233,16 @@ class HumanPathTest(unittest.TestCase):
         self.configure_gates()
         r = self.run_cmd("gate")
         self.assertEqual(self.next_line(r),
-                         "Next: DISPATCH_WORKER [REVIEW] — role reviewer")
+                         "Next: Worker needed (DISPATCH_WORKER) [Review] — role reviewer")
 
         self.write(".prumo/artifacts/06_review.md", REVIEW)
         r = self.run_cmd("advance")
-        self.assertTrue(self.next_line(r).startswith("Next: WAIT_HUMAN — "), r.stdout)
+        self.assertTrue(self.next_line(r).startswith("Next: Decision needed (WAIT_HUMAN) — "), r.stdout)
 
         # L11: status shows the path with the current stage marked.
         r = self.run_cmd("status")
-        self.assertIn("[BOLT_CHECK]", r.stdout)
-        self.assertIn("SEED -> SCAN", r.stdout)
+        self.assertIn("[Build pass check]", r.stdout)
+        self.assertIn("Seed -> Scan", r.stdout)
 
     def test_core_render_without_any_poll(self):
         """A human who starts with the core, before ever running `next`."""

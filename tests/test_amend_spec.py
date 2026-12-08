@@ -98,7 +98,7 @@ class TestAmendSpecHappyPath(AmendSpecTestCase):
         # the confirmation names both hashes and the stage reset
         self.assertIn(old_hash[:12], r.stdout)
         self.assertIn(new_hash[:12], r.stdout)
-        self.assertIn("BUILD", r.stdout)
+        self.assertIn("back to the builder", r.stdout)
 
         # both digest lines in the spec carry the new hash
         text = self.spec_text()
@@ -193,7 +193,7 @@ class TestAmendSpecHappyPath(AmendSpecTestCase):
         self.amend_bolt1_files()
         r = self.must("amend-spec", "--reason", "bolt 02 needs the helper too",
                       "--approved-by", "Ana")
-        self.assertIn("BOLT_CHECK -> BUILD", r.stdout)
+        self.assertIn("back to the builder", r.stdout)
         after = load_state(self.target)
         self.assertEqual(after["stage"], "BUILD")
         self.assertEqual(after["bolt"], 1, "the amendment does not advance the bolt")
@@ -384,7 +384,7 @@ class TestAmendSpecKeepsTheFreezeHonest(AmendSpecTestCase):
         write_state_polled(self.target, state)
         self.fill_bolt(1)
         r = self.must("gate")
-        self.assertIn("GATE -> REVIEW (PASS)", r.stdout)
+        self.assertIn("Gate -> Review (PASS", r.stdout)
 
     def test_gate_never_accepts_the_old_hash(self):
         """Rolling the file back to the pre-amendment bytes fails the gate."""
@@ -470,7 +470,7 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
         self.assertFalse(opt["recommended"])
         self.assertIn("--approved-by {approver}", opt["command"])
         self.assertIn("--reason \"{feedback}\"", opt["command"])
-        self.assertEqual(opts[0]["label"], "Next bolt", "the recommendation is unchanged")
+        self.assertEqual(opts[0]["label"], "Next build pass", "the recommendation is unchanged")
         # the template actually runs: substitute the placeholders and execute it
         command = opt["command"].replace("{approver}", "Ana")
         command = command.replace("{feedback}", "bolt 02 needs the helper module")

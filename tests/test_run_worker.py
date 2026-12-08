@@ -121,7 +121,7 @@ class TestDefaultIsInert(RunWorkerCase):
     def test_next_text_is_the_prompt_at_build(self):
         self.set_stage("BUILD")
         r = self.must("next")
-        self.assertTrue(r.stdout.startswith("DISPATCH_WORKER [BUILD]"), r.stdout[:80])
+        self.assertTrue(r.stdout.startswith("Worker needed (DISPATCH_WORKER) [Build]"), r.stdout[:120])
 
     def test_subagent_value_explicitly_is_also_inert(self):
         self.set_runner("subagent")
@@ -164,7 +164,7 @@ class TestConfiguredDirective(RunWorkerCase):
         self.set_runner(self.fake_runner(self.target / "captured.md"))
         self.set_stage("BUILD")
         r = self.must("next")
-        self.assertTrue(r.stdout.startswith("RUN_LOCAL:"), r.stdout)
+        self.assertTrue(r.stdout.startswith("Run locally (RUN_LOCAL):"), r.stdout)
         self.assertIn("prumo.py run-worker", r.stdout)
 
 

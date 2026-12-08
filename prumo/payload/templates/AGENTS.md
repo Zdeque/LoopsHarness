@@ -19,8 +19,9 @@ python .prumo/prumo.py next --json
 Act on `directive`:
 
 - **`WAIT_HUMAN`** — Stop and ask the user, in this fixed minimal format:
-  1. one context line from `context` (loop, stage, progress — e.g.
-     "loop_02 · CHOOSE_SCOPE, stage 3/16");
+  1. one context line — print `context.context_line` verbatim (it already
+     carries run, stage, build pass and attempt in human-readable form, e.g.
+     "run 02 · Choose scope (stage 3/16) · build pass 01 · attempt 1 of 3");
   2. `question.text` verbatim, with `question.purpose` as its why;
   3. the options as a short numbered list — label plus each option's own
      `description`, the recommended option first (say so).
