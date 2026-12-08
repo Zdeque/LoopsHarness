@@ -27,11 +27,11 @@ The agent proposes. You decide. Prumo checks.
 
 - **Makes you state the core first.** What you are building, what it solves, what survives when you cut everything else. No core, no code.
 - **Puts the core in every worker's head.** Every worker prompt is stamped with it, so a fresh context never starts blind.
-- **Forces every real decision to you.** A few options, one recommendation, signed with your name.
+- **Forces every real decision to you.** A few options, one recommendation, signed with your name — and every question carries its purpose, so you know what the answer is for.
 - **Runs your real checks and keeps the receipts.** Lint, tests, build, with timeouts and full logs.
 - **Freezes the spec** once you approve it. Change one character and the gate refuses to run.
 - **Keeps builders in their lane.** Each slice declares its files up front. Anything outside gets caught.
-- **Reviews blind.** A fresh worker sees the diff and the spec. The gate logs and the builder's own report are sealed on disk until the review ends.
+- **Reviews blind.** A fresh worker sees only the diff and the spec. The builder's own report and the gate evidence are sealed on disk until the review ends.
 - **Refuses to act on stale state.** Two transitions back to back, or a step invented after a failure, and the machine stops you until you have actually looked.
 
 ## Things your agent will try
@@ -46,23 +46,26 @@ The agent proposes. You decide. Prumo checks.
 | Act on a step it invented after a failure | stale state refused until it polls again |
 | Touch files outside the bolt | scope diff fails the gate |
 | Resubmit the same output after a failure | `advance` blocks it |
-| Read the gate logs during a "blind" review | they are sealed, and not at their usual path |
+| Read the builder's report or the gate evidence during a "blind" review | they are sealed, and not at their usual paths |
 | Let a test hang forever | timeout, and a timeout is a failure |
 | Grade its own homework | a fresh worker does it, blind |
 | Write "fast, clean, robust" as acceptance criteria | lint blocks it |
 | Make up a metric | undated or unsourced numbers block. `NOT MEASURED` is always allowed |
-| Publish while it is supposed to be writing a runbook | release commands refused at PUBLISH |
 | Rewrite history | hash-chained `audit.log`; `doctor` checks it |
 
 No vibes. Just exit codes.
 
 ## How it works
 
+One run of the loop is sixteen stages. Seven of them are yours — the machine
+never decides what matters:
+
 ```
-CORE ─▶ SEED ─▶ SCAN ─▶ PROTOTYPE ─▶ SPEC ─▶ BUILD ─▶ PUBLISH ─▶ MEASURE ─▶ next loop
-you     you     worker  worker+you   worker  bolts    worker     worker
-why &   loop            fail fast     you     you gate you        facts
-refs    cut             before spec   freeze  & review deploy     only
+◎ Seed → ▸ Scan → ◎ Choose scope → ▸ Prototype → ◎ Prototype check → ▸ Spec
+→ ◎ Spec approval → ▸ Build → ⚙ Gate → ▸ Review → ◎ Build pass check
+→ ▸ Publish → ◎ Deploy confirm → ▸ Measure → ◎ Close run → Done
+
+◎ you decide   ▸ a worker works   ⚙ the machine runs your checks locally
 ```
 
 Three roles, no overlap:
@@ -83,13 +86,13 @@ It answers with one of five things: `DISPATCH_WORKER` (run this worker with this
 
 Every command that changes state answers the same way, so a step is one call rather than two — the transition and the next directive come back together.
 
-Building happens in small **bolts**:
+Building happens in small **bolts**, and the checkpoint loops until the plan is built:
 
 ```
 BUILD       worker implements one bolt, inside its declared files
-GATE        spec hash → scope diff → your lint/test/build
+GATE        spec hash → scope diff → your lint/test/build → plugins → evidence
 REVIEW      fresh worker audits the diff against the spec, blind
-BOLT_CHECK  you pick: next bolt, steer, or finish
+BOLT_CHECK  you pick: next bolt, amend the spec, steer, or finish
 ```
 
 The machine's tokens (`bolt`, `loop`, `WAIT_HUMAN`, the stage names) are the
@@ -112,24 +115,35 @@ A loop cannot start if the core is missing, half-filled, full of `<placeholders>
 
 ## What a checkpoint looks like
 
+The machine computes the question, the orchestrator relays it in a fixed
+minimal format — where you are, what is being asked, why it matters, and what
+each option costs:
+
 ```
-agent:  The scan is ready. Three slices, one recommended:
-
-          1. Option B — "CLI-first proof" (recommended)
-             smallest cut that tests the core
-          2. Option A — "Full web app"
-          3. Option C — "Plugin API first"
-          4. Something else
-
-you:    why B?
-agent:  Your core says the value is in the rules biting, not the UI.
-        B puts a working gate in your hands in one bolt.
-
-you:    1
-agent:  [runs] choose --option "B" --approved-by "Ana Silva"
+run 01 · Choose scope (stage 3/16) · build pass 01 · attempt 1 of 3
+Decision needed (WAIT_HUMAN): run 01 cuts toward: prove the loop end to end. Which scope serves it?
+  why: run 01 cuts toward: prove the loop end to end — it serves the core: the rules must bite, not the UI
+  1. Option B: CLI-first proof (recommended)
+     smallest cut that tests the core; Effort Low; unknown: none
+     run: python .prumo/prumo.py choose --option B --approved-by "Ana Silva"
+  2. Option A: Full web app
+     the whole product surface; Effort High; unknown: whether the UI carries its weight
+     run: python .prumo/prumo.py choose --option A --approved-by "Ana Silva"
+  3. None — rework the scan
+     Send the scan back with feedback.
+     run: python .prumo/prumo.py rework --feedback "<feedback>" --approved-by "Ana Silva"
 ```
 
-Don't like what a worker made? Send it back, verbatim:
+You answer `1` (or `B`, or "actually, rework it — the scan misses the CLI-only
+constraint"), and the orchestrator runs the matching command. The decision is
+yours; the recommendation is the worker's; the audit log keeps both.
+
+Two things worth knowing about questions:
+
+- **A question with only one answer is never asked.** If a checkpoint collapses
+  to a single lawful path, the machine says so as a defect report instead of
+  performing a fake choice.
+- **Don't like what a worker made?** Send it back, verbatim:
 
 ```bash
 python .prumo/prumo.py rework --feedback "the scan misses the CLI-only constraint" --approved-by "Ana"
@@ -163,13 +177,13 @@ Then tell your agent to start. On Devin CLI/Desktop, run `/prumo`. It will:
 
 You approve everything. The agent just types. On other platforms, the same flow lives in the `AGENTS.md` protocol.
 
-**Driving it yourself, with no agent?** `next` tells you the next step, and every transition prints the step after it:
+**Driving it yourself, with no agent?** `next` tells you the next step in plain text, and every transition prints the step after it:
 
 ```bash
 python .prumo/prumo.py core --init     # create core.json and print the questions
 # fill .prumo/core.json, then:
 python .prumo/prumo.py core --render-md --approved-by "Ana Silva"
-python .prumo/prumo.py next            # -> fill 00_seed.md and run seed
+python .prumo/prumo.py next            # what the machine wants next, with its why
 python .prumo/prumo.py gates           # suggested lint/test/build commands for your stack
 ```
 
@@ -264,7 +278,7 @@ Be honest about the string. It shows the wall is crooked; it does not handcuff t
 
 Installed by default with `--platform devin`:
 
-- `/prumo`: the orchestrator skill. Turns `WAIT_HUMAN` into real question prompts and keys the interview to the phase the machine reports.
+- `/prumo`: the orchestrator skill. Turns `WAIT_HUMAN` into real question prompts in the fixed minimal format, and keys the interview to the phase the machine reports.
 - Seven worker profiles (`prumo-scanner` … `prumo-analyst`) with per-role tool limits. The reviewer cannot edit; the publisher cannot deploy.
 - An experimental `devin_guard` hook that blocks decision commands unless you were actually asked this turn, refuses release commands during PUBLISH, catches shell writes to protected files, and keeps the core, state, audit log, history and sealed review inputs from direct writes. The CLI's own validation is the real enforcement.
 
