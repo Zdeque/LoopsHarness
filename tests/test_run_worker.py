@@ -97,7 +97,7 @@ class TestDefaultIsInert(RunWorkerCase):
         self.assertEqual(cfg.get("worker_runner"), "subagent")
 
     def test_next_json_dispatch_payload_at_every_worker_stage(self):
-        """DISPATCH_WORKER payload shape is exactly the pre-feature shape."""
+        """DISPATCH_WORKER payload shape, plus the bearings `context` block."""
         for stage in WORKER_STAGES:
             self.set_stage(stage)
             r = self.must("next", "--json")
@@ -108,11 +108,12 @@ class TestDefaultIsInert(RunWorkerCase):
             self.assertEqual(payload["subagent_profile"], "prumo-" + payload["role"], stage)
             # `question` belongs to WAIT_HUMAN only: a dispatch never carries one
             self.assertNotIn("question", payload, stage)
-            # exact key set of the pre-feature payload (BUILD also carries the
+            # exact key set of the dispatch payload (BUILD also carries the
             # escape-hatch options and artifacts; `options` is omitted when there
-            # is nothing to offer — see build_next_json)
+            # is nothing to offer — see build_next_json). `context` is the
+            # read-only bearings block carried by every directive.
             expected = {"directive", "stage", "loop", "bolt", "message", "approver_hint",
-                        "role", "subagent_profile", "prompt"}
+                        "context", "role", "subagent_profile", "prompt"}
             if stage == "BUILD":
                 expected |= {"artifacts", "options"}
             self.assertEqual(set(payload), expected, stage)

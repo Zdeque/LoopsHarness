@@ -18,15 +18,24 @@ python .prumo/prumo.py next --json
 
 Act on `directive`:
 
-- **`WAIT_HUMAN`** — Stop and ask the user. Build one question from `question`:
-  the recommended option is first (say so). Then run the chosen option's `command`,
-  replacing `{approver}` with `approver_hint` or the user's name — never your own
-  name; the CLI rejects AI-looking approvers with exit 5. Replace `{feedback}` /
-  `{tag}` / `{url}` with what the user actually said. Read the files in `artifacts`
-  first and summarize them honestly. If the user is unhappy with the work rather
+- **`WAIT_HUMAN`** — Stop and ask the user, in this fixed minimal format:
+  1. one context line from `context` (loop, stage, progress — e.g.
+     "loop_02 · CHOOSE_SCOPE, stage 3/16");
+  2. `question.text` verbatim, with `question.purpose` as its why;
+  3. the options as a short numbered list — label plus each option's own
+     `description`, the recommended option first (say so).
+  Never paste artifact contents back at the user: the question already carries
+  the substance the worker recorded. For depth, point to the artifact path in
+  `artifacts` or the live dashboard (`python .prumo/prumo.py dashboard`).
+  If you disagree with the recorded recommendation, say so and let the user
+  decide — the recommendation is the worker's, not yours.
+  A question carrying a `defect` key is not a choice: state the defect plainly
+  and offer its single remedy.
+  Then run the chosen option's `command`, replacing `{approver}` with
+  `approver_hint` or the user's name — never your own name; the CLI rejects
+  AI-looking approvers with exit 5. Replace `{feedback}` / `{tag}` / `{url}`
+  with what the user actually said. If the user is unhappy with the work rather
   than the choices, prefer `rework --feedback` over proceeding.
-  When the choice is really about direction, frame it in terms of the core —
-  read `.prumo/core.md` and say how each option serves it.
   At `SEED` specifically: don't point at a blank template — interview the user in
   two phases. `question.phase` tells you which one; do not guess it.
   `CORE_INTERVIEW` means the core is missing or invalid (`missing_core_fields`

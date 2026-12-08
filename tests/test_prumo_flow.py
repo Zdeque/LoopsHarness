@@ -705,13 +705,19 @@ class TestLoopsFlow(PrumoTestCase):
     def test_next_after_install_prints_wait_human(self):
         # fresh install: the first instruction is the core interview, because
         # `seed` refuses until the core validates. Text mode must not send the
-        # user to the seed first (it did, and seed bounced them).
+        # user to the seed first (it did, and seed bounced them). The text
+        # opens with one bearings line, then the question with its why.
         r = self.run_cmd("next")
-        first_line = r.stdout.splitlines()[0] if r.stdout else ""
+        lines = r.stdout.splitlines()
         self.assertEqual(
-            first_line,
+            lines[0],
+            "loop_01 · SEED (stage 1/16) · bolt 01 · retries 0/2",
+            f"expected the bearings line first, got: {lines[0] if lines else ''!r}",
+        )
+        self.assertEqual(
+            lines[1],
             "WAIT_HUMAN: Define the project core first (CORE_INTERVIEW).",
-            f"expected the core interview first, got: {first_line!r}",
+            f"expected the core interview second, got: {lines[1:2]!r}",
         )
         self.assertIn("core --init", r.stdout)
 

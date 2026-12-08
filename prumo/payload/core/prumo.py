@@ -9,6 +9,8 @@ import contextlib
 import datetime as _dt
 import fnmatch
 import hashlib
+import html as _html
+import http.server
 import io
 import json
 import os
@@ -17,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 # --------------------------------------------------------------------------- #
@@ -2172,6 +2175,7 @@ def cmd_status(ws, args):
     print(f"Breaker:   {'TRIPPED' if state['circuit_broken'] else 'ok'}")
     print(f"Spec hash: {short_hash}")
     print(f"Pending:   {pending}")
+    print(f"Track live: {py_launcher()} .prumo/prumo.py dashboard")
 
 
 def _suggest_gates(root):
@@ -2456,6 +2460,27 @@ def cmd_doctor(ws, args):
             )
             warns.append("seal")
 
+    # 13. the checkpoint question is a real gate
+    # A question with only one answer is already responded, so a question
+    # that is not a real fork is a bug in the state machine, not a
+    # checkpoint. Surfaced here, never a silent fallback recommendation.
+    if state is not None and state.get("stage") in WAIT_HUMAN_STAGES and cfg is not None:
+        try:
+            core_ok, _core_errors = validate_core(ws)
+            q, _artifacts = compute_question(ws, state, cfg)
+            violations = _check_question_gate(q, purpose_required=core_ok)
+            if violations:
+                line("FAIL", "question",
+                     f"not a real gate at {state['stage']}: " + "; ".join(violations))
+                fails.append("question")
+            else:
+                kind = ("a defect report with one remedy" if q.get("defect")
+                        else f"a real fork ({len(q.get('options') or [])} options)")
+                line("PASS", "question", f"{kind} at {state['stage']}")
+        except Exception as exc:
+            line("FAIL", "question", f"could not be checked: {exc}")
+            fails.append("question")
+
     if fails:
         sys.exit(EXIT_FAIL)
 
@@ -2622,7 +2647,7 @@ def read_field(text, section, label):
 def parse_scan_options(text):
     """Parse `### Option X: <title>` blocks in 01_sinais.md §4.
 
-    Returns list of dicts: letter, title, effort, unknown."""
+    Returns list of dicts: letter, title, problem, effort, unknown."""
     out = []
     for m in re.finditer(r"^### (Option [A-Z]):\s*(.+)$", text, flags=re.M):
         title = m.group(2).strip().strip("`").strip()
@@ -2630,11 +2655,13 @@ def parse_scan_options(text):
         nxt = re.search(r"^### ", text[block_start:], flags=re.M)
         end = block_start + nxt.start() if nxt else len(text)
         block = text[block_start:end]
+        problem = re.search(r"^-\s*\*\*Problem Addressed:\*\*\s*(.+)$", block, flags=re.M)
         effort = re.search(r"^-\s*\*\*Prototype Effort:\*\*\s*`?(\w+)`?", block, flags=re.M)
         unknown = re.search(r"^-\s*\*\*Primary Unknown to Test in Prototype:\*\*\s*(.+)$", block, flags=re.M)
         out.append({
             "letter": m.group(1),
             "title": title,
+            "problem": problem.group(1).strip() if problem else "",
             "effort": effort.group(1) if effort else "",
             "unknown": unknown.group(1).strip() if unknown else "",
         })
@@ -2650,10 +2677,30 @@ def parse_variants(text):
 
 
 def parse_candidates(text):
-    """Parse `### Candidate X:` headings in 09_next_loop.md §2. Returns list of dicts: label, title."""
+    """Parse `### Candidate X:` blocks in 09_next_loop.md §2.
+
+    Returns list of dicts: label, title, goal, impact, scope, evidence.
+    The substance fields are what the human actually decides on; the
+    question builder renders them as the option description."""
     out = []
     for m in re.finditer(r"^### (Candidate [A-Z]):\s*(.+)$", text, flags=re.M):
-        out.append({"label": m.group(1), "title": m.group(2).strip().strip("`").strip()})
+        block_start = m.end()
+        nxt = re.search(r"^### ", text[block_start:], flags=re.M)
+        end = block_start + nxt.start() if nxt else len(text)
+        block = text[block_start:end]
+
+        def field(label):
+            r = re.search(rf"^-\s*\*\*{re.escape(label)}:\*\*\s*(.+)$", block, flags=re.M)
+            return r.group(1).strip().strip("`").strip() if r else ""
+
+        out.append({
+            "label": m.group(1),
+            "title": m.group(2).strip().strip("`").strip(),
+            "goal": field("Proposed Goal"),
+            "impact": field("Expected Impact"),
+            "scope": field("Estimated Scope"),
+            "evidence": field("Trigger Evidence (`08_medicoes.md`)"),
+        })
     return out
 
 
@@ -2677,6 +2724,113 @@ def _cmd_str(sub, extra=""):
 def _opt(label, recommended, description, command):
     return {"label": label, "recommended": bool(recommended),
             "description": description, "command": command}
+
+
+def _section_first_line(text, section):
+    """The first non-empty prose line of a `## N.` section, '' when absent.
+
+    Used to quote an artifact's own framing (the intent's core purpose, the
+    prototype's primary unknown) back to the human, so the question names
+    the stake in the artifact's words, not the machine's.
+    """
+    lines = text.split("\n")
+    prefix = f"## {section}."
+    start = None
+    for idx, ln in enumerate(lines):
+        if ln.startswith(prefix):
+            start = idx + 1
+            break
+    if start is None:
+        return ""
+    for ln in lines[start:]:
+        s = ln.strip()
+        if s.startswith("## "):
+            break
+        if not s or s.startswith("<!--"):
+            continue
+        return s
+    return ""
+
+
+def _question_purpose(ws, state):
+    """The why under every human question: what this loop is for.
+
+    Deterministic and best-effort, like the North Star block: a missing or
+    unreadable core/seed degrades to "" (the question still prints), and a
+    valid core always yields a non-empty purpose because innermost_core is
+    required for validity. Workers get this context injected into every
+    prompt; the human making the decision gets it in the question.
+    """
+    seed_text = _north_star_seed_text(ws)
+    goal = _seed_scalar(seed_text, "2", "Core Problem / Goal") if seed_text else ""
+    serves = _seed_scalar(seed_text, "1", "How this loop serves the core") if seed_text else ""
+    core_line = ""
+    try:
+        if ws.core_json_path.exists():
+            data = json.loads(ws.core_json_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                core_line = str(data.get("innermost_core", "")).strip()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        core_line = ""
+    parts = []
+    if goal:
+        parts.append(f"loop_{state['loop']:02d} cuts toward: {goal}")
+    if serves:
+        parts.append(f"it serves the core: {serves}")
+    elif core_line:
+        parts.append(f"the core: {core_line}")
+    return " — ".join(parts)
+
+
+def _check_question_gate(q, purpose_required=False):
+    """Violations that make a question not a real gate.
+
+    The rule: a question with only one answer is already responded, so the
+    machine never asks it. A question that is not a real fork — fewer than
+    two options, no single recommendation, an option without substance,
+    the same outcome twice — is a bug in the state machine, not a
+    checkpoint. A defect report (q['defect']) is the honest exception: it
+    carries exactly one remedy, because the answer is already responded.
+    """
+    if not q:
+        return ["no question was built for this checkpoint"]
+    violations = []
+    if not (q.get("text") or "").strip():
+        violations.append("empty question text")
+    opts = q.get("options") or []
+    rec = [o for o in opts if o.get("recommended")]
+    if q.get("defect"):
+        if len(opts) != 1:
+            violations.append(
+                f"a defect report must carry exactly one remedy, got {len(opts)}"
+            )
+        if len(rec) != 1:
+            violations.append("the remedy must be the recommended option")
+    else:
+        if len(opts) < 2:
+            violations.append(
+                f"{len(opts)} option(s): a question with only one answer is "
+                "already responded — collapse the checkpoint, do not ask it"
+            )
+        if len(rec) != 1:
+            violations.append(f"{len(rec)} recommended options (expected exactly 1)")
+    for o in opts:
+        if not (o.get("description") or "").strip():
+            violations.append(f"option '{o.get('label', '?')}' has no description")
+        if q.get("defect") and not (o.get("command") or "").strip():
+            violations.append(f"a defect remedy must carry a command: '{o.get('label', '?')}'")
+    seen = {}
+    for o in opts:
+        key = (o.get("command") or "", (o.get("description") or "").strip())
+        if key in seen:
+            violations.append(
+                f"options '{seen[key]}' and '{o.get('label', '?')}' are the same outcome twice"
+            )
+        else:
+            seen[key] = o.get("label", "?")
+    if purpose_required and not (q.get("purpose") or "").strip():
+        violations.append("no purpose: the question does not say what it serves")
+    return violations
 
 
 def compute_question(ws, state, cfg):
@@ -2724,6 +2878,10 @@ def compute_question(ws, state, cfg):
                     "Define the project core first: what are you building, what does it solve, "
                     "what survives the stripping test, and which references guide it (with the why)?"
                 ),
+                "purpose": (
+                    "the core is the innermost ring: every loop, worker and question "
+                    "serves it, and the seed is refused until it exists"
+                ),
                 "options": opts,
                 "notes_flag": "",
             }
@@ -2735,6 +2893,13 @@ def compute_question(ws, state, cfg):
         if path.exists():
             missing = seed_missing_fields(path.read_text(encoding="utf-8"))
         ready = not missing
+        goal = _seed_scalar(
+            _north_star_seed_text(ws), "2", "Core Problem / Goal"
+        )
+        text = (
+            f"loop_{state['loop']:02d} exists to: {goal}. Is the seed ready to scan?"
+            if goal else "Is 00_seed.md filled in and ready to scan?"
+        )
         opts = [
             _opt("00_seed.md is ready", ready, "Start the SCAN stage.",
                  _cmd_str("seed --approved-by {approver}")),
@@ -2743,7 +2908,8 @@ def compute_question(ws, state, cfg):
         opts.sort(key=lambda o: not o["recommended"])
         q = {
             "phase": "SEED_INTERVIEW",
-            "text": "Is 00_seed.md filled in and ready to scan?",
+            "text": text,
+            "purpose": _question_purpose(ws, state),
             "options": opts,
             "notes_flag": "",
             "missing_fields": missing,
@@ -2752,42 +2918,70 @@ def compute_question(ws, state, cfg):
 
     if stage == "CHOOSE_SCOPE":
         art("01_sinais.md")
-        opts = []
         path = ws.artifact("01_sinais.md")
-        scan_opts = parse_scan_options(path.read_text(encoding="utf-8")) if path.exists() else []
-        rec_letter = read_field(path.read_text(encoding="utf-8"), "4", "Recommended Option") if path.exists() else ""
+        scan_text = path.read_text(encoding="utf-8") if path.exists() else ""
+        scan_opts = parse_scan_options(scan_text) if scan_text else []
+        rec_letter = read_field(scan_text, "4", "Recommended Option") if scan_text else ""
         rec_letter = re.sub(r"^Option\s+", "", rec_letter).strip()
-        if rec_letter not in [o["letter"].split()[-1] for o in scan_opts]:
-            rec_letter = scan_opts[0]["letter"].split()[-1] if scan_opts else ""
-        for o in scan_opts[:3]:
-            letter = o["letter"].split()[-1]
-            desc = ""
+        letters = [o["letter"].split()[-1] for o in scan_opts]
+        if rec_letter not in letters:
+            rec_letter = letters[0] if letters else ""
+        if not scan_opts:
+            # A question with only one answer is already responded: with no
+            # parseable scope options the only lawful transition is rework,
+            # so this is a defect report, not a choice.
+            q = {
+                "text": f"loop_{state['loop']:02d} has no scope to choose: "
+                        "01_sinais.md carries no parseable options (Section 4).",
+                "defect": "01_sinais.md Section 4 has no parseable scope options",
+                "purpose": _question_purpose(ws, state),
+                "options": [
+                    _opt("Rework the scan", True,
+                         "Send the scan back to the scanner with what is missing.",
+                         _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
+                ],
+                "notes_flag": "--feedback",
+            }
+            return q, artifacts
+        goal = _seed_scalar(_north_star_seed_text(ws), "2", "Core Problem / Goal")
+        text = (
+            f"loop_{state['loop']:02d} cuts toward: {goal}. Which scope serves it?"
+            if goal else f"Which scope should loop_{state['loop']:02d} prototype?"
+        )
+        # Recommended option first, so a recommendation beyond the first
+        # three candidates is never silently dropped.
+        order = ([rec_letter] if rec_letter else []) + [
+            l for l in letters if l != rec_letter
+        ]
+        opts = []
+        for letter in order[:3]:
+            o = next(c for c in scan_opts if c["letter"].split()[-1] == letter)
+            bits = []
+            if o["problem"]:
+                bits.append(o["problem"])
             if o["effort"]:
-                desc += f"Effort {o['effort']}"
+                bits.append(f"Effort {o['effort']}")
             if o["unknown"]:
-                desc += ("; " if desc else "") + f"unknown: {o['unknown']}"
-            opts.append(_opt(f"{o['letter']}: {o['title']}", letter == rec_letter, desc,
+                bits.append(f"unknown: {o['unknown']}")
+            opts.append(_opt(f"{o['letter']}: {o['title']}", letter == rec_letter,
+                             "; ".join(bits),
                              _cmd_str(f"choose --option {letter} --approved-by {{approver}}")))
-        opts.append(_opt("None — rework the scan", not scan_opts,
+        opts.append(_opt("None — rework the scan", False,
                          "Send the scan back with feedback.",
                          _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")))
-        if not any(o["recommended"] for o in opts):
-            opts[-1]["recommended"] = True
-        # exactly one recommended, first
-        rec = [o for o in opts if o["recommended"]]
-        if len(rec) > 1:
-            for o in rec[1:]:
-                o["recommended"] = False
         opts.sort(key=lambda o: not o["recommended"])
-        q = {"text": f"Which scope should loop_{state['loop']:02d} prototype?",
+        q = {"text": text,
+             "purpose": _question_purpose(ws, state),
              "options": opts, "notes_flag": "--notes"}
         return q, artifacts
 
     if stage == "PROTO_CHECK":
         art("02_prototype_log.md")
         path = ws.artifact("02_prototype_log.md")
-        variants = parse_variants(path.read_text(encoding="utf-8")) if path.exists() else []
-        rec_var = read_field(path.read_text(encoding="utf-8"), "2", "Recommended Variant") if path.exists() else ""
+        proto_text = path.read_text(encoding="utf-8") if path.exists() else ""
+        variants = parse_variants(proto_text) if proto_text else []
+        unknown = read_field(proto_text, "1", "Primary Unknown Being Tested") if proto_text else ""
+        rec_var = read_field(proto_text, "2", "Recommended Variant") if proto_text else ""
         rec_var = re.sub(r"^Variant\s+", "", rec_var).strip()
         opts = []
         if variants:
@@ -2800,14 +2994,29 @@ def compute_question(ws, state, cfg):
                          _cmd_str("proto --action refine --notes \"{feedback}\" --approved-by {approver}")))
         opts.append(_opt("Pivot", False, "Archive the sandbox and try a different direction.",
                          _cmd_str("proto --action pivot --notes \"{feedback}\" --approved-by {approver}")))
-        q = {"text": "What is the prototype decision?",
+        text = (
+            f"The prototype set out to answer: {unknown}. What is the verdict?"
+            if unknown else "What is the prototype decision?"
+        )
+        q = {"text": text,
+             "purpose": _question_purpose(ws, state),
              "options": opts, "notes_flag": "--notes"}
         return q, artifacts
 
     if stage == "SPEC_APPROVAL":
         art("03_intent.md")
         art("04_spec.md")
-        q = {"text": "Approve the spec?",
+        intent_path = ws.artifact("03_intent.md")
+        intent = (
+            _section_first_line(intent_path.read_text(encoding="utf-8"), "1")
+            if intent_path.exists() else ""
+        )
+        text = (
+            f"Approving freezes the build contract for: {intent}. Approve the spec?"
+            if intent else "Approve the spec?"
+        )
+        q = {"text": text,
+             "purpose": _question_purpose(ws, state),
              "options": [
                  _opt("Approve and freeze the spec", True, "Start BUILD (bolt 1).",
                       _cmd_str("approve-spec --approved-by {approver}")),
@@ -2825,6 +3034,13 @@ def compute_question(ws, state, cfg):
         if path.exists():
             planned = count_bolt_headings(path.read_text(encoding="utf-8"))
         more = state["bolt"] < planned if planned else False
+        if more:
+            remaining = planned - state["bolt"]
+            text = (f"Bolt {state['bolt']:02d} passed gate and review; "
+                    f"{remaining} bolt(s) remain in the plan. What next?")
+        else:
+            text = (f"Bolt {state['bolt']:02d} passed gate and review; "
+                    "the build can be finished. What next?")
         opts = [
             _opt("Next bolt", more, f"Move to bolt {state['bolt'] + 1:02d}.",
                  _cmd_str("next-bolt --approved-by {approver}")),
@@ -2839,7 +3055,8 @@ def compute_question(ws, state, cfg):
                  _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
         ]
         opts.sort(key=lambda o: not o["recommended"])
-        q = {"text": f"Bolt {state['bolt']:02d} passed gate and review. What next?",
+        q = {"text": text,
+             "purpose": _question_purpose(ws, state),
              "options": opts,
              "notes_flag": "--feedback"}
         return q, artifacts
@@ -2864,7 +3081,14 @@ def compute_question(ws, state, cfg):
 
     if stage == "DEPLOY_CONFIRM":
         art("07_release.md")
-        q = {"text": "Confirm the deploy happened?",
+        outcome = _seed_scalar(_north_star_seed_text(ws), "7", "Observable Outcome")
+        text = (
+            f"Confirming unlocks MEASURE against the loop's outcome: {outcome}. "
+            "Did the deploy happen?"
+            if outcome else "Confirm the deploy happened?"
+        )
+        q = {"text": text,
+             "purpose": _question_purpose(ws, state),
              "options": [
                  _opt("Deploy confirmed", True, "Move to the MEASURE stage.",
                       _cmd_str("confirm-deploy --tag \"{tag}\" --url \"{url}\" --approved-by {approver}")),
@@ -2877,39 +3101,117 @@ def compute_question(ws, state, cfg):
     if stage == "CLOSE_LOOP":
         art("09_next_loop.md")
         path = ws.artifact("09_next_loop.md")
-        cands = parse_candidates(path.read_text(encoding="utf-8")) if path.exists() else []
-        rec_cand = read_field(path.read_text(encoding="utf-8"), "2", "Recommended Candidate") if path.exists() else ""
+        loop_text = path.read_text(encoding="utf-8") if path.exists() else ""
+        cands = parse_candidates(loop_text) if loop_text else []
+        rec_reason = read_field(loop_text, "2", "Recommendation Reason") if loop_text else ""
+        rec_cand = read_field(loop_text, "2", "Recommended Candidate") if loop_text else ""
         rec_cand = re.sub(r"^Candidate\s+", "", rec_cand).strip()
-        opts = []
+        if not cands:
+            # No parseable candidates: the analyst's closure report is
+            # defective, but the fork is still real — send it back, or
+            # accept a candidate-less closure knowingly.
+            q = {"text": f"Close loop_{state['loop']:02d}: the analyst carried no "
+                         "next-loop candidates (09_next_loop.md Section 2).",
+                 "purpose": _question_purpose(ws, state),
+                 "options": [
+                     _opt("Rework the analyst", True,
+                          "Send the closure report back so the next-loop candidates exist.",
+                          _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
+                     _opt("Archive and stop anyway", False,
+                          "Close the harness without next-loop candidates, knowingly.",
+                          _cmd_str("close-loop --approved-by {approver}")),
+                 ],
+                 "notes_flag": "--feedback"}
+            return q, artifacts
         letters = [c["label"].split()[-1] for c in cands]
         order = []
         if rec_cand in letters:
             order.append(rec_cand)
         order += [l for l in letters if l != rec_cand]
+        opts = []
         for letter in order[:3]:
             c = next((c for c in cands if c["label"].split()[-1] == letter), None)
-            title = c["title"] if c else ""
-            opts.append(_opt(f"Start the next loop with Candidate {letter}: {title}",
-                             letter == order[0] if order else False,
-                             "Archive this loop and start loop N+1.",
+            if not c:
+                continue
+            bits = []
+            if c["goal"]:
+                bits.append(c["goal"])
+            if c["impact"]:
+                bits.append(f"Impact: {c['impact']}")
+            if c["scope"]:
+                bits.append(c["scope"])
+            desc = " · ".join(bits)
+            if letter == order[0] and rec_reason:
+                desc = f"Analyst recommends: {rec_reason} — {desc}" if desc else rec_reason
+            opts.append(_opt(f"Start the next loop with Candidate {letter}: {c['title']}",
+                             letter == order[0], desc[:200],
                              _cmd_str(f"close-loop --next --candidate \"Candidate {letter}\" --approved-by {{approver}}")))
-        opts.append(_opt("Archive and stop", not order, "Close the harness without a next loop.",
+        opts.append(_opt("Archive and stop", False, "Close the harness without a next loop.",
                          _cmd_str("close-loop --approved-by {approver}")))
-        if not any(o["recommended"] for o in opts):
-            opts[0]["recommended"] = True
         opts.sort(key=lambda o: not o["recommended"])
         q = {"text": f"Close loop_{state['loop']:02d}: archive and continue?",
+             "purpose": _question_purpose(ws, state),
              "options": opts, "notes_flag": "--notes"}
         return q, artifacts
 
     return None, artifacts
 
 
+def _payload_context(ws, state, cfg):
+    """The bearings an orchestrator needs before relaying a directive.
+
+    Everything here is derived from state.json, config.json and the audit
+    log — read-only, deterministic, never raising: a missing file simply
+    yields empty values. This is what lets an agent give the human context
+    without pasting artifact contents back at them.
+    """
+    stage = state.get("stage", "")
+    try:
+        stage_index = STAGE_ORDER.index(stage) + 1
+    except ValueError:
+        stage_index = 0
+    events = []
+    try:
+        lines = ws.audit_path.read_text(encoding="utf-8").splitlines()
+        events = [ln for ln in lines if ln.strip()][-5:]
+    except (OSError, UnicodeDecodeError):
+        events = []
+    return {
+        "loop": state.get("loop"),
+        "stage": stage,
+        "stage_index": stage_index,
+        "stage_total": len(STAGE_ORDER),
+        "bolt": state.get("bolt"),
+        "proto_round": state.get("proto_round"),
+        "retries": state.get("retries"),
+        "max_retries": cfg.get("max_retries"),
+        "circuit_broken": bool(state.get("circuit_broken")),
+        "updated_at": state.get("updated_at", ""),
+        "recent_events": events,
+    }
+
+
+def _breaker_question(ws, state):
+    """The intervention question shown while the circuit breaker is tripped."""
+    return {
+        "text": "The circuit breaker tripped. How do you want to intervene?",
+        "purpose": _question_purpose(ws, state),
+        "options": [
+            _opt("Steer with feedback", True, "Clear the breaker and send the bolt back.",
+                 _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
+            _opt("Reset the breaker", False, "Reset retries and retry as-is.",
+                 _cmd_str("reset-breaker --approved-by {approver}")),
+        ],
+        "notes_flag": "--feedback",
+    }
+
+
 def build_next_json(ws, state, cfg, text_msg):
     """Build the JSON payload for `next --json` mirroring cmd_next's branching."""
     stage = state["stage"]
     out = {"directive": "", "stage": stage, "loop": state["loop"],
-           "bolt": state["bolt"], "message": text_msg}
+           "bolt": state["bolt"], "message": text_msg,
+           "context": _payload_context(ws, state, cfg)}
     approvers = cfg.get("approvers", [])
     out["approver_hint"] = approvers[0] if len(approvers) == 1 else None
 
@@ -2917,16 +3219,7 @@ def build_next_json(ws, state, cfg, text_msg):
         out["directive"] = "CIRCUIT_BREAKER"
         le = ws.artifact("last_error.txt")
         out["error_file"] = str(le.relative_to(ws.repo_root)) if le.exists() else None
-        out["question"] = {
-            "text": "The circuit breaker tripped. How do you want to intervene?",
-            "options": [
-                _opt("Steer with feedback", True, "Clear the breaker and send the bolt back.",
-                     _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
-                _opt("Reset the breaker", False, "Reset retries and retry as-is.",
-                     _cmd_str("reset-breaker --approved-by {approver}")),
-            ],
-            "notes_flag": "--feedback",
-        }
+        out["question"] = _breaker_question(ws, state)
         return out
 
     if stage in ("SEED", "CHOOSE_SCOPE", "PROTO_CHECK", "SPEC_APPROVAL",
@@ -3024,6 +3317,11 @@ def _resolve_placeholders(cmd):
 def _format_question_text(q):
     """Render one WAIT_HUMAN question as the numbered text a human can act on."""
     lines = [f"WAIT_HUMAN: {q.get('text', '')}"]
+    purpose = (q.get("purpose") or "").strip()
+    if purpose:
+        lines.append(f"  why: {purpose}")
+    if q.get("defect"):
+        lines.append("  This is not a choice: the only lawful path is below.")
     for i, opt in enumerate(q.get("options") or [], 1):
         label = opt.get("label", "")
         if opt.get("recommended"):
@@ -3112,6 +3410,21 @@ def _one_line_directive(ws, state, cfg):
     return stage
 
 
+def _context_line(state, cfg):
+    """One line of bearings above every WAIT_HUMAN question: where the human is."""
+    stage = state["stage"]
+    parts = [f"loop_{state['loop']:02d}"]
+    if stage in STAGE_ORDER:
+        parts.append(f"{stage} (stage {STAGE_ORDER.index(stage) + 1}/{len(STAGE_ORDER)})")
+    else:
+        parts.append(stage)
+    parts.append(f"bolt {state['bolt']:02d}")
+    parts.append(f"retries {state['retries']}/{cfg.get('max_retries', 0)}")
+    if state.get("circuit_broken"):
+        parts.append("BREAKER TRIPPED")
+    return " · ".join(parts)
+
+
 def _next_text(ws, state, cfg):
     """The plain-text output of `next` (exactly what humans see)."""
     stage = state["stage"]
@@ -3124,13 +3437,17 @@ def _next_text(ws, state, cfg):
         return msg
 
     if stage == "SEED":
-        # The core gates the seed. Text mode used to say "fill the seed and run
+        # The core gates the seed. Text mode used to say "fill the seed and
         # seed", which the CLI then refused; ask the machine what is actually
         # missing so the first instruction is the true one.
         q, _artifacts = compute_question(ws, state, cfg)
         if q and q.get("phase") == "CORE_INTERVIEW":
             errors = q.get("missing_core_fields") or ["core.json and core.md are missing"]
-            lines = ["WAIT_HUMAN: Define the project core first (CORE_INTERVIEW)."]
+            lines = [_context_line(state, cfg),
+                    "WAIT_HUMAN: Define the project core first (CORE_INTERVIEW)."]
+            purpose = (q.get("purpose") or "").strip()
+            if purpose:
+                lines.append(f"  why: {purpose}")
             lines.extend(f"  {entry}" for entry in errors[:3])
             if len(errors) > 3:
                 lines.append(
@@ -3147,12 +3464,14 @@ def _next_text(ws, state, cfg):
                 f'    {py_launcher()} .prumo/prumo.py core --render-md --approved-by "<your name>"',
             ]
             return "\n".join(lines)
-        return _format_question_text(q) if q else (
+        body = _format_question_text(q) if q else (
             "WAIT_HUMAN: Fill .prumo/artifacts/00_seed.md and run 'seed'")
+        return _context_line(state, cfg) + "\n" + body
 
     if stage in WAIT_HUMAN_STAGES:
         q, _artifacts = compute_question(ws, state, cfg)
-        return _format_question_text(q) if q else f"WAIT_HUMAN: {stage}"
+        body = _format_question_text(q) if q else f"WAIT_HUMAN: {stage}"
+        return _context_line(state, cfg) + "\n" + body
 
     if stage == "GATE":
         return _one_line_directive(ws, state, cfg).replace("RUN_LOCAL — run: ", "RUN_LOCAL: ")
@@ -4876,6 +5195,403 @@ def cmd_close_loop(ws, args):
 
 
 # --------------------------------------------------------------------------- #
+# Dashboard — a live, read-only HTML page tracking the loop
+# --------------------------------------------------------------------------- #
+
+_DASHBOARD_REFRESH_SEC = 2
+
+_DASHBOARD_CSS = """
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body {
+  font: 15px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  margin: 0 auto; padding: 2rem 1.5rem 4rem; max-width: 58rem;
+  background: #faf9f7; color: #21201c;
+}
+h1 { font-size: 1.15rem; margin: 0 0 .2rem; letter-spacing: .02em; }
+h2 { font-size: .8rem; margin: 2.2rem 0 .8rem; text-transform: uppercase;
+     letter-spacing: .12em; color: #6b675f; }
+.sub { color: #6b675f; font-size: .85rem; margin: 0; }
+.badge { display: inline-block; padding: .05rem .5rem; border-radius: .6rem;
+         font-size: .75rem; vertical-align: middle; }
+.badge.breaker { background: #b3402f; color: #fff; }
+.badge.done { background: #2f7d4f; color: #fff; }
+.badge.loop { background: #e8e5df; color: #21201c; }
+.path { display: flex; flex-wrap: wrap; gap: .35rem; margin: 1rem 0 0; }
+.chip { padding: .18rem .55rem; border-radius: .5rem; font-size: .78rem;
+        border: 1px solid #d8d4cc; background: #fff; color: #6b675f; }
+.chip.human { border-style: solid; }
+.chip.current { background: #21201c; color: #faf9f7; border-color: #21201c; font-weight: 700; }
+.chip.done { color: #9a958c; border-color: #e8e5df; background: #f3f1ec;
+             text-decoration: line-through; }
+.chip.worker::before { content: "\\25B8 "; }
+.chip.human::before { content: "\\25CE "; }
+.chip.gate::before { content: "\\2699 "; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+         gap: .6rem; margin: 0; padding: 0; list-style: none; }
+.facts li { background: #fff; border: 1px solid #e8e5df; border-radius: .5rem;
+            padding: .5rem .7rem; }
+.facts .k { display: block; font-size: .7rem; text-transform: uppercase;
+            letter-spacing: .1em; color: #9a958c; }
+.directive { background: #21201c; color: #faf9f7; border-radius: .5rem;
+             padding: .8rem 1rem; font-size: .95rem; overflow-wrap: anywhere; }
+.q { background: #fff; border: 1px solid #d8d4cc; border-radius: .5rem;
+     padding: 1rem 1.2rem; }
+.q .text { font-size: 1.02rem; margin: 0 0 .4rem; }
+.q .purpose { color: #6b675f; margin: 0 0 .8rem; }
+.q .purpose::before { content: "why: "; font-weight: 700; }
+.q .defect { color: #b3402f; margin: 0 0 .8rem; }
+ol.opts { margin: 0; padding-left: 1.4rem; }
+ol.opts li { margin: .55rem 0; }
+ol.opts .desc { display: block; color: #6b675f; font-size: .88rem; }
+ol.opts .cmd { display: block; font-size: .8rem; color: #9a958c;
+               overflow-wrap: anywhere; }
+ol.opts .rec { font-weight: 700; }
+ol.opts .rec::after { content: " \\2014 recommended"; font-weight: 400;
+                      color: #2f7d4f; font-size: .8rem; }
+table.log { border-collapse: collapse; width: 100%; font-size: .85rem; }
+table.log td { border-top: 1px solid #e8e5df; padding: .45rem .6rem;
+               vertical-align: top; }
+table.log td.when { color: #9a958c; white-space: nowrap; width: 8.5rem; }
+table.log td.meta { color: #6b675f; font-size: .8rem; width: 40%; }
+.err { background: #f6e7e4; border: 1px solid #d8b3ac; color: #7c2d21;
+       border-radius: .5rem; padding: 1rem; }
+footer { margin-top: 3rem; color: #9a958c; font-size: .75rem; }
+"""
+
+# Friendly renderings of audit TRANSITION events for the decision log.
+_AUDIT_ROW_EVENTS = {
+    "seed": "Seed approved — scanning begins",
+    "choose": "Scope chosen",
+    "proto-lock": "Prototype locked",
+    "proto-refine": "Prototype refinement round",
+    "proto-pivot": "Prototype pivoted",
+    "approve-spec": "Spec approved and frozen — build begins",
+    "amend-spec": "Spec amended mid-build",
+    "gate-pass": "Gate passed — review begins",
+    "next-bolt": "Next bolt",
+    "steer": "Bolt steered with feedback",
+    "finish-build": "Build finished — publishing",
+    "confirm-deploy": "Deploy confirmed — measuring begins",
+    "rework": "Sent back for rework",
+    "close-loop": "Loop closed",
+    "close-loop-next": "Loop closed — next loop started",
+    "advance": "Worker output accepted",
+    "reset-breaker": "Circuit breaker reset",
+    "fail": "Attempt failed",
+    "CORE_UPDATED": "Project core updated",
+    "SPEC_AMENDED": "Frozen spec amended",
+    "CORE_INIT": "Core file created from template",
+}
+
+
+def _load_state_raw(ws):
+    """Read state.json for display. Returns (state_or_None, error_message)."""
+    try:
+        return json.loads(ws.state_path.read_text(encoding="utf-8")), ""
+    except FileNotFoundError:
+        return None, "state.json not found — run 'python .prumo/prumo.py init' first."
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"state.json could not be read: {exc}"
+
+
+def _load_config_raw(ws):
+    """Read config.json for display. Returns a dict, {} when unreadable."""
+    try:
+        data = json.loads(ws.config_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _audit_rows(ws, limit=60):
+    """Parse audit.log into human-readable decision rows, newest first.
+
+    Only the events a steering human cares about: transitions (what was
+    decided, by whom, where it sent the machine), core updates, spec
+    amendments. Gate, plugin and worker-run noise is skipped. Read-only
+    and total: an unreadable log yields an empty list.
+    """
+    keep = {"TRANSITION", "CORE_UPDATED", "SPEC_AMENDED", "CORE_INIT"}
+    rows = []
+    try:
+        lines = ws.audit_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return rows
+    for ln in lines:
+        parts = [p.strip() for p in ln.split("|")]
+        if len(parts) < 2:
+            continue
+        event = parts[1]
+        if event not in keep:
+            continue
+        kv = {}
+        for p in parts[2:]:
+            if "=" in p and not p.startswith("h="):
+                k, _, v = p.partition("=")
+                # audit quotes values with whitespace (json.dumps); the page
+                # shows the human the value, not the storage format
+                if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                    try:
+                        v = json.loads(v)
+                    except json.JSONDecodeError:
+                        v = v.strip('"')
+                kv[k] = v
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})", parts[0])
+        when = f"{m.group(1)} {m.group(2)} UTC" if m else parts[0]
+        evt = kv.get("event", "")
+        if evt in _AUDIT_ROW_EVENTS:
+            desc = _AUDIT_ROW_EVENTS[evt]
+        elif event in _AUDIT_ROW_EVENTS:
+            desc = _AUDIT_ROW_EVENTS[event]
+        else:
+            desc = evt or event
+        rows.append({"when": when, "desc": desc, "meta": kv})
+    rows.reverse()
+    return rows[:limit]
+
+
+def _dashboard_question(ws, state, cfg):
+    """The current question for the page, or None. Never raises."""
+    try:
+        if state.get("circuit_broken"):
+            return _breaker_question(ws, state)
+        if state.get("stage") in WAIT_HUMAN_STAGES:
+            q, _artifacts = compute_question(ws, state, cfg)
+            return q
+    except Exception:
+        return None
+    return None
+
+
+def _dashboard_directive(ws, state, cfg):
+    """The one-line pending directive for the page, or ''. Never raises."""
+    try:
+        return _one_line_directive(ws, state, cfg)
+    except Exception:
+        return ""
+
+
+def _stage_kind(stage):
+    if stage in WAIT_HUMAN_STAGES:
+        return "human"
+    if stage == "GATE":
+        return "gate"
+    if stage in ROLE_OUTPUTS:
+        return "worker"
+    return ""
+
+
+def _render_dashboard(ws):
+    """Render the dashboard page as HTML. Read-only and total."""
+    esc = _html.escape
+    state, state_err = _load_state_raw(ws)
+    cfg = _load_config_raw(ws)
+    generated = now_iso()[:19].replace("T", " ") + " UTC"
+
+    head = (
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+        f"<meta http-equiv=\"refresh\" content=\"{_DASHBOARD_REFRESH_SEC}\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        f"<title>Prumo — {esc(str(cfg.get('project_name') or 'project'))}</title>\n"
+        f"<style>{_DASHBOARD_CSS}</style>\n</head>\n<body>\n"
+    )
+
+    if state is None:
+        return (
+            head
+            + "<h1>Prumo dashboard</h1>\n"
+            f"<div class=\"err\">{esc(state_err)}</div>\n"
+            + f"<footer>generated {esc(generated)} · read-only · "
+              "python .prumo/prumo.py dashboard</footer>\n</body>\n</html>\n"
+        )
+
+    stage = state.get("stage", "?")
+    loop = state.get("loop", 0)
+    breaker = bool(state.get("circuit_broken"))
+
+    # header ------------------------------------------------------------
+    badges = [f'<span class="badge loop">loop_{loop:02d}</span>']
+    if breaker:
+        badges.append('<span class="badge breaker">circuit breaker tripped</span>')
+    if stage == "DONE":
+        badges.append('<span class="badge done">loop complete</span>')
+    body = [
+        f"<h1>Prumo — {esc(str(cfg.get('project_name') or 'project'))}</h1>",
+        f"<p class=\"sub\">{' '.join(badges)}</p>",
+        f"<p class=\"sub\">generated {esc(generated)} · read-only page</p>",
+    ]
+
+    # stage stepper --------------------------------------------------------
+    try:
+        cur_idx = STAGE_ORDER.index(stage)
+    except ValueError:
+        cur_idx = -1
+    chips = []
+    for i, s in enumerate(STAGE_ORDER):
+        cls = ["chip", _stage_kind(s)]
+        if i == cur_idx:
+            cls.append("current")
+        elif cur_idx >= 0 and i < cur_idx:
+            cls.append("done")
+        chips.append(f'<span class="{" ".join(c for c in cls if c)}">{esc(s)}</span>')
+    body += ["<h2>Where the loop is</h2>",
+             '<div class="path">' + "\n".join(chips) + "</div>",
+             '<p class="sub">◎ human checkpoints · ▸ worker stages '
+             '· ⚙ local gate</p>']
+
+    # key facts ------------------------------------------------------------
+    spec_hash = str(state.get("spec_hash", ""))[:12] or "none"
+    facts = [
+        ("stage", f"{stage} ({cur_idx + 1}/{len(STAGE_ORDER)})" if cur_idx >= 0 else stage),
+        ("bolt", f"{state.get('bolt', 0):02d}"),
+        ("prototype round", str(state.get("proto_round", 0))),
+        ("retries", f"{state.get('retries', 0)}/{cfg.get('max_retries', '?')}"),
+        ("circuit breaker", "TRIPPED" if breaker else "ok"),
+        ("spec hash", spec_hash),
+    ]
+    facts_html = "".join(
+        f"<li><span class=\"k\">{esc(k)}</span>{esc(str(v))}</li>" for k, v in facts
+    )
+    body += ["<h2>Key facts</h2>", f"<ul class=\"facts\">{facts_html}</ul>"]
+
+    # pending directive ----------------------------------------------------
+    directive = _dashboard_directive(ws, state, cfg)
+    if directive:
+        body += ["<h2>Pending</h2>",
+                 f"<div class=\"directive\">{esc(directive)}</div>"]
+
+    # this loop is cutting toward -------------------------------------------
+    seed_text = _north_star_seed_text(ws)
+    goal = _seed_scalar(seed_text, "2", "Core Problem / Goal") if seed_text else ""
+    scope = str(state.get("selected_scope", "") or "")
+    lines = []
+    if goal:
+        lines.append(f"<p class=\"sub\">{esc(goal)}</p>")
+    if scope:
+        lines.append(f"<p class=\"sub\">selected scope: {esc(scope)}</p>")
+    if lines:
+        body += ["<h2>This loop is cutting toward</h2>"] + lines
+
+    # current question ------------------------------------------------------
+    q = _dashboard_question(ws, state, cfg)
+    if q:
+        q_html = ['<div class="q">',
+                  f'<p class="text">{esc(q.get("text", ""))}</p>']
+        purpose = (q.get("purpose") or "").strip()
+        if purpose:
+            q_html.append(f'<p class="purpose">{esc(purpose)}</p>')
+        if q.get("defect"):
+            q_html.append(
+                f'<p class="defect">Defect: {esc(q["defect"])} — '
+                "the answer is already responded; only the remedy below is lawful.</p>"
+            )
+        opts_html = ['<ol class="opts">']
+        for opt in q.get("options") or []:
+            rec = " rec" if opt.get("recommended") else ""
+            opts_html.append(f"<li class=\"opt{rec}\">{esc(opt.get('label', ''))}")
+            desc = opt.get("description") or ""
+            if desc:
+                opts_html.append(f'<span class="desc">{esc(desc)}</span>')
+            cmd = _resolve_placeholders(opt.get("command"))
+            if cmd:
+                opts_html.append(f'<span class="cmd">run: {esc(cmd)}</span>')
+            opts_html.append("</li>")
+        opts_html.append("</ol>")
+        q_html += opts_html + ["</div>"]
+        body += ["<h2>The question on your desk</h2>"] + q_html
+
+    # decision log ------------------------------------------------------------
+    rows = _audit_rows(ws)
+    if rows:
+        trs = []
+        for row in rows:
+            meta_bits = []
+            kv = row["meta"]
+            for key in ("approved_by", "option", "variant", "reason",
+                        "round", "bolt", "to", "loop"):
+                if kv.get(key):
+                    meta_bits.append(f"{key}={esc(kv[key])}")
+            meta = " · ".join(meta_bits)
+            trs.append(
+                f"<tr><td class=\"when\">{esc(row['when'])}</td>"
+                f"<td>{esc(row['desc'])}</td>"
+                f"<td class=\"meta\">{meta}</td></tr>"
+            )
+        body += ["<h2>How you got here — decisions, newest first</h2>",
+                 '<table class="log">',
+                 "<tr><th></th><th></th><th></th></tr>" + "\n".join(trs) + "</table>"]
+    else:
+        body += ["<h2>How you got here</h2>",
+                 '<p class="sub">no decisions recorded yet (audit.log empty)</p>']
+
+    body += [
+        f"<footer>generated {esc(generated)} · read-only · auto-refresh every "
+        f"{_DASHBOARD_REFRESH_SEC}s · python .prumo/prumo.py dashboard</footer>",
+        "</body>\n</html>\n",
+    ]
+    return head + "\n".join(body)
+
+
+class _DashboardHandler(http.server.BaseHTTPRequestHandler):
+    """Serves the dashboard. Read-only: every GET re-renders from live files."""
+
+    ws = None
+
+    def do_GET(self):
+        if self.path not in ("/", "/index.html"):
+            self.send_error(404)
+            return
+        try:
+            page = _render_dashboard(self.ws)
+        except Exception as exc:  # total: a render bug must not 500 the page
+            page = (
+                "<!doctype html><meta charset=\"utf-8\">"
+                "<title>Prumo</title><body style=\"font-family:monospace;padding:2rem\">"
+                "<h1>Prumo dashboard</h1>"
+                f"<p>The page could not be rendered:</p><pre>{_html.escape(str(exc))}</pre>"
+                "</body>"
+            )
+        body = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):  # keep the serving console quiet
+        pass
+
+
+def make_dashboard_server(ws, host, port):
+    """Bind a read-only dashboard server. Returns the ThreadingHTTPServer."""
+    handler = type("BoundDashboardHandler", (_DashboardHandler,), {"ws": ws})
+    return http.server.ThreadingHTTPServer((host, port), handler)
+
+
+def cmd_dashboard(ws, args):
+    # read-only, like status and doctor: allowed in worker mode
+    try:
+        srv = make_dashboard_server(ws, args.host, args.port)
+    except OSError as exc:
+        die(f"dashboard: cannot listen on {args.host}:{args.port} ({exc}) — "
+            "is the port taken? Try --port.", EXIT_FAIL)
+    url = f"http://{args.host}:{srv.server_address[1]}/"
+    print(f"Prumo dashboard serving at {url} (read-only; Ctrl-C stops it)")
+    if not args.no_open:
+        import webbrowser
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        print("dashboard stopped")
+
+
+# --------------------------------------------------------------------------- #
 # Argument parser
 # --------------------------------------------------------------------------- #
 
@@ -4960,6 +5676,23 @@ def build_parser():
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     sub.add_parser("doctor", help="Run health checks on the workspace.")
+    s = sub.add_parser(
+        "dashboard",
+        help="Serve a live HTML page tracking this loop (read-only).",
+        description=(
+            "Serve a read-only HTML page at localhost showing where the current "
+            "loop is: the stage path with the current stage marked, key facts, "
+            "the pending question with its purpose, and a decision log drawn "
+            "from the audit trail. The page re-renders from live files on every "
+            "load and auto-refreshes; nothing is ever written. Ctrl-C stops it."
+        ),
+    )
+    s.add_argument("--port", type=int, default=8765,
+                   help="Port to listen on (default 8765).")
+    s.add_argument("--host", default="127.0.0.1",
+                   help="Address to bind (default 127.0.0.1).")
+    s.add_argument("--no-open", dest="no_open", action="store_true",
+                   help="Do not open the browser automatically.")
     sub.add_parser(
         "gates",
         help="Suggest lint/test/build gate commands for this repo (read-only).",
@@ -4989,6 +5722,7 @@ COMMANDS = {
     "rework": cmd_rework,
     "doctor": cmd_doctor,
     "gates": cmd_gates,
+    "dashboard": cmd_dashboard,
     "next": cmd_next,
     "advance": cmd_advance,
     "run-worker": cmd_run_worker,

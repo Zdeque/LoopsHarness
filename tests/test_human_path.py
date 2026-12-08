@@ -131,11 +131,16 @@ class HumanPathTest(unittest.TestCase):
 
     def test_text_only_walkthrough(self):
         # W1: the first instruction is the core interview, and it names the fix.
+        # The text opens with one bearings line, then the question with its why.
         r = self.run_cmd("next")
         self.assertTrue(
-            r.stdout.startswith("WAIT_HUMAN: Define the project core first"),
+            r.stdout.startswith(
+                "loop_01 · SEED (stage 1/16) · bolt 01 · retries 0/2\n"
+                "WAIT_HUMAN: Define the project core first"
+            ),
             r.stdout,
         )
+        self.assertIn("  why: the core is the innermost ring", r.stdout)
         self.assertIn("core --init", r.stdout)
 
         # L9: core --init creates the file and prints the questions.

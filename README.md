@@ -170,6 +170,8 @@ python .prumo/prumo.py gates           # suggested lint/test/build commands for 
 
 At a worker stage, `next` says which role you are playing, which file to write, and that you run `advance` when done. `status` shows where you are on the path.
 
+Want to see the loop instead of reading it? `python .prumo/prumo.py dashboard` serves a live page at localhost — the stage path with where you are, the pending question with its why, and every decision you have made so far. Read-only; stop it with Ctrl-C.
+
 Re-running the installer is safe. It updates the tooling and keeps your core, artifacts and history.
 
 Set your name once per shell:
@@ -210,6 +212,7 @@ Be honest about the string. It shows the wall is crooked; it does not handcuff t
 | `rework --feedback …` | send work back to its worker |
 | `run-worker [--timeout S]` | optional, off by default: run the configured headless worker, then advance |
 | `gates` | suggest lint/test/build commands for this repo; read-only |
+| `dashboard [--port P] [--no-open]` | serve a live read-only page tracking the loop: stage path, key facts, the pending question with its purpose, the decision log |
 | `doctor` | workspace health report; allowed in worker mode |
 
 ## Exit codes

@@ -38,12 +38,21 @@ Parse the JSON and act on `directive`:
 
 ### `WAIT_HUMAN`
 
-Ask the user exactly one `ask_user_question` call built from `question`:
+Ask the user exactly one `ask_user_question` call built from `question`, in
+this fixed minimal format:
 
-- Question text: `question.text`.
+- Lead with one context line from `context`: loop, stage, progress — e.g.
+  "loop_02 · CHOOSE_SCOPE, stage 3/15 · retries 0/2".
+- Question text: `question.text`. Say `question.purpose` as its why.
 - Options: use `question.options` in order (the recommended option is already
-  first — say "(recommended)" in its label). Use each option's `description`.
+  first — say "(recommended)" in its label). Use each option's `description`;
+  it already carries the substance the worker recorded.
 - There are at most 4 options, so they fit in one question.
+- Never paste artifact contents into the chat. For depth, point the user to
+  the artifact path in `artifacts` or the live dashboard
+  (`python .prumo/prumo.py dashboard`).
+- A question carrying a `defect` key is not a choice: state the defect plainly
+  and offer its single remedy.
 
 Then translate the user's answer into the matching option's `command`:
 
@@ -55,9 +64,9 @@ Then translate the user's answer into the matching option's `command`:
   do nothing and stop the loop — tell the user what to do and wait.
 - `question.notes_flag` tells you which flag free-text notes belong to, if the
   user volunteered any.
-- Before running the command, read the artifacts listed in `artifacts` yourself
-  and show the user a two-or-three sentence summary of what they're deciding on.
-  If `question.missing_fields` is present and non-empty, list those fields.
+- If what the options claim contradicts what you can see, say so before
+  running anything — that contradiction is the honest part. Otherwise the
+  question is the summary; do not re-summarize the artifacts at the user.
 - At `SEED`, `question.phase` tells you which interview to run and
   `question.missing_core_fields` / `question.missing_fields` tell you exactly
   what is missing — see "The seed interview" below.
@@ -192,7 +201,9 @@ project's full power — never write them without the user seeing them first.
 
 ## Asking good questions
 
-- Read the artifacts before asking. Ask only what you cannot decide from them.
+- The question payload is the summary: purpose, stake and option substance
+  come from the machine. Read the artifacts only to verify a claim that looks
+  wrong, or when the user asks for depth.
 - Never ask more than 5 questions in a row without new information.
 - The recommendation comes from the artifacts (the scanner's, analyst's or
   prototyper's own recommendation), not from your judgment. If you disagree with

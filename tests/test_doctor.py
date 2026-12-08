@@ -13,7 +13,7 @@ import json
 import re
 import unittest
 
-from tests.test_prumo_flow import PrumoTestCase, load_state
+from tests.test_prumo_flow import PrumoTestCase, load_state, write_state
 
 
 class DoctorCase(PrumoTestCase):
@@ -277,6 +277,29 @@ class TestDoctorTotality(DoctorCase):
                 r = self.run_cmd("doctor")
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertIn(r.returncode, (0, 1), r.stderr)
+
+
+class TestDoctorQuestionGate(DoctorCase):
+    """doctor verifies the checkpoint question is a real gate: a question
+    with only one answer is already responded, so a question that is not
+    a real fork is a state-machine bug, not user error."""
+
+    def test_fresh_workspace_question_is_a_real_gate(self):
+        r = self.doctor()
+        self.assertEqual(self.status_of(r.stdout, "question"), "PASS", r.stdout)
+        self.assertIn("a real fork (2 options) at SEED", r.stdout)
+
+    def test_defect_report_at_choose_scope_is_still_a_clean_gate(self):
+        # A scan without parseable options is a defect report: one remedy,
+        # honestly presented — not a fabricated choice.
+        (self.target / ".prumo" / "artifacts" / "01_sinais.md").write_text(
+            "# Signals\n\n## 4. Scope Candidates\n", encoding="utf-8")
+        state = load_state(self.target)
+        state["stage"] = "CHOOSE_SCOPE"
+        write_state(self.target, state)
+        r = self.doctor()
+        self.assertEqual(self.status_of(r.stdout, "question"), "PASS", r.stdout)
+        self.assertIn("a defect report with one remedy at CHOOSE_SCOPE", r.stdout)
 
 
 if __name__ == "__main__":

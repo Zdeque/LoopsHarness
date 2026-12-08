@@ -45,7 +45,7 @@ class TestReadmeCoverage(unittest.TestCase):
         commands = ["init", "status", "next", "advance", "gate", "seed", "choose",
                     "proto", "approve-spec", "amend-spec", "next-bolt", "steer",
                     "finish-build", "confirm-deploy", "reset-breaker", "close-loop",
-                    "rework", "run-worker", "gates", "doctor", "core"]
+                    "rework", "run-worker", "gates", "dashboard", "doctor", "core"]
         for cmd in commands:
             self.assertIn(cmd, README, f"command '{cmd}' missing from README")
 
