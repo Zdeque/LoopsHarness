@@ -23,6 +23,7 @@ import unittest
 from tests.test_prumo_flow import (
     PrumoTestCase,
     load_state,
+    write_state,
     write_state_polled,
 )
 
@@ -326,21 +327,33 @@ class TestAmendSpecRefusals(AmendSpecTestCase):
         self.assertIn("SPEC_AMEND_NOOP", log)
         self.assertNotIn("SPEC_AMENDED", log)
 
-    def test_stale_state_is_refused(self):
-        state = self.goto_frozen_build()
-        old_hash, old_text = state["spec_hash"], self.spec_text()
+    def test_amendment_arms_the_next_command(self):
+        """A text-mode amendment prints the next step, so the next command runs."""
+        self.goto_frozen_build()
         self.amend_bolt1_files()
         self.must("amend-spec", "--reason", "first amendment", "--approved-by", "Ana")
         new_hash = load_state(self.target)["spec_hash"]
         before = self.spec_text()
         self.amend_bolt1_files("src/second.py")
-        # no `next` in between: the orchestrator has not seen the new contract
-        r = self.run_cmd("amend-spec", "--reason", "second amendment", "--approved-by", "Ana")
+        # no `next` in between: the printed directive armed the next command
+        self.must("amend-spec", "--reason", "second amendment", "--approved-by", "Ana")
+        self.assertNotEqual(load_state(self.target)["spec_hash"], new_hash)
+        self.assertNotEqual(self.spec_text(), before)
+        self.assertEqual(len([l for l in self.audit_lines() if "SPEC_AMENDED" in l]), 2)
+
+    def test_unpolled_state_is_refused(self):
+        """The stale guard still refuses a state the orchestrator never saw."""
+        self.goto_frozen_build()
+        self.amend_bolt1_files()
+        old_hash, old_text = load_state(self.target)["spec_hash"], self.spec_text()
+        state = load_state(self.target)
+        state["last_polled_version"] = 0
+        write_state(self.target, state)
+        r = self.run_cmd("amend-spec", "--reason", "x", "--approved-by", "Ana")
         self.assertEqual(r.returncode, 1)
         self.assertIn("STALE_STATE", r.stderr)
-        self.assertEqual(load_state(self.target)["spec_hash"], new_hash)
-        self.assertNotEqual(self.spec_text(), before)  # the edit itself stays
-        self.assertEqual(len([l for l in self.audit_lines() if "SPEC_AMENDED" in l]), 1)
+        self.assertEqual(load_state(self.target)["spec_hash"], old_hash)
+        self.assertEqual(self.spec_text(), old_text)
 
 
 class TestAmendSpecKeepsTheFreezeHonest(AmendSpecTestCase):

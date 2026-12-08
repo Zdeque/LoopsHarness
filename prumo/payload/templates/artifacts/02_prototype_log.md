@@ -17,7 +17,7 @@
 ---
 
 ## 2. Prototype Variants Built (Round 1)
-<!-- The `prototyper` builds 2 to 3 lightweight, runnable variations (mockups, interactive HTML/CSS flows, CLI stubs, or API mocks) so the human can compare trade-offs firsthand. -->
+<!-- Build one or more lightweight, runnable variations (mockups, interactive HTML/CSS flows, CLI stubs, or API mocks). Two or three when the unknown is real and the trade-offs need comparing; a single variant is enough when there is nothing to compare. `advance` requires at least one file under the sandbox. -->
 
 ### Variant A: `<Short Variant Name>`
 - **Entrypoint / Path:** `.prumo/prototypes/loop_01/variant_a/`
@@ -67,7 +67,7 @@
 
 ---
 
-## 5. Human Prototype Decision (Required to Unlock `SPEC`)
+## 5. Human Prototype Decision (Required before `SPEC`)
 <!-- Populated by `python .prumo/prumo.py proto --action <refine|pivot|lock> --notes "..."` -->
 
 - **Decision:** `PENDING` <!-- PENDING | REFINE | PIVOT | LOCKED -->

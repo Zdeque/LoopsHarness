@@ -156,7 +156,19 @@ Then tell your agent to start. On Devin CLI/Desktop, run `/prumo`. It will:
 2. Interview you for the loop's **seed**. Once per loop.
 3. Read your stack and propose your **lint, test and build commands**. You say yes, it types.
 
-You approve everything. The agent just types. On other platforms, the same flow lives in the `AGENTS.md` protocol, or drive it yourself with `python .prumo/prumo.py next`.
+You approve everything. The agent just types. On other platforms, the same flow lives in the `AGENTS.md` protocol.
+
+**Driving it yourself, with no agent?** `next` tells you the next step, and every transition prints the step after it:
+
+```bash
+python .prumo/prumo.py core --init     # create core.json and print the questions
+# fill .prumo/core.json, then:
+python .prumo/prumo.py core --render-md --approved-by "Ana Silva"
+python .prumo/prumo.py next            # -> fill 00_seed.md and run seed
+python .prumo/prumo.py gates           # suggested lint/test/build commands for your stack
+```
+
+At a worker stage, `next` says which role you are playing, which file to write, and that you run `advance` when done. `status` shows where you are on the path.
 
 Re-running the installer is safe. It updates the tooling and keeps your core, artifacts and history.
 
@@ -183,7 +195,7 @@ Be honest about the string. It shows the wall is crooked; it does not handcuff t
 | `init` | create missing workspace files; never overwrites |
 | `status` | stage summary; allowed in worker mode |
 | `next [--json]` | the next directive |
-| `core [--check] [--render-md]` | validate the core, or render `core.md` from `core.json` |
+| `core [--check] [--init] [--render-md]` | validate the core, create it from the template, or render `core.md` from `core.json` |
 | `seed` | validate core and seed, enter SCAN |
 | `advance` | validate outputs, move forward |
 | `gate` | hash → scope → gates → plugins → evidence |
@@ -197,6 +209,7 @@ Be honest about the string. It shows the wall is crooked; it does not handcuff t
 | `close-loop [--next] [--candidate C]` | archive the loop and the core; optionally start the next |
 | `rework --feedback …` | send work back to its worker |
 | `run-worker [--timeout S]` | optional, off by default: run the configured headless worker, then advance |
+| `gates` | suggest lint/test/build commands for this repo; read-only |
 | `doctor` | workspace health report; allowed in worker mode |
 
 ## Exit codes

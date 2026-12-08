@@ -29,6 +29,29 @@ ADVANCE_STAGES = {
     "PUBLISH", "MEASURE",
 }
 
+# The machine's full path, in order. Used by `status` to show where the human is.
+STAGE_ORDER = [
+    "SEED", "SCAN", "CHOOSE_SCOPE", "PROTOTYPE", "PROTO_CHECK", "SPEC",
+    "SPEC_APPROVAL", "BUILD", "GATE", "REVIEW", "BOLT_CHECK", "PUBLISH",
+    "DEPLOY_CONFIRM", "MEASURE", "CLOSE_LOOP", "DONE",
+]
+
+# What a human acting as the worker for a stage must produce. The text output
+# of `next` uses this to tell a hand-driving user what to write, because the
+# worker brief alone says "never run next/advance" and never names the role.
+ROLE_OUTPUTS = {
+    "SCAN": ("scanner", ".prumo/artifacts/01_sinais.md"),
+    "PROTOTYPE": ("prototyper",
+                  ".prumo/artifacts/02_prototype_log.md and files under .prumo/prototypes/loop_XX/"),
+    "SPEC": ("specifier", ".prumo/artifacts/03_intent.md and .prumo/artifacts/04_spec.md"),
+    "BUILD": ("builder",
+              ".prumo/artifacts/bolts/bolt_XX.md, the production code, and its tests"),
+    "REVIEW": ("reviewer", ".prumo/artifacts/06_review.md"),
+    "PUBLISH": ("publisher", ".prumo/artifacts/07_release.md"),
+    "MEASURE": ("analyst",
+                ".prumo/artifacts/08_medicoes.md and .prumo/artifacts/09_next_loop.md"),
+}
+
 DEFAULT_CONFIG = {
     "project_name": "target-project",
     "max_retries": 2,
@@ -2075,17 +2098,15 @@ def dispatch_prompt(stage, state, cfg, ws):
             parts.append("Human feedback (rework):")
             parts.append(fb.read_text(encoding="utf-8"))
     parts.append(worker_constraints_block(cfg))
-    # Append the style guide to scanner/specifier/publisher/analyst prompts.
+    # Cite the style guide instead of inlining it: every prompt used to carry
+    # ~30 lines of the same text, which buried the actual task.
     if stage in ("SCAN", "SPEC", "PUBLISH", "MEASURE"):
         sg = ws.templates_dir / "style_guide.md"
         if sg.exists():
-            try:
-                parts.append(
-                    "\n\nWriting style (from .prumo/templates/style_guide.md):\n"
-                    + sg.read_text(encoding="utf-8")
-                )
-            except OSError:
-                pass
+            parts.append(
+                "\n\nWriting style: follow .prumo/templates/style_guide.md "
+                "(read it before writing; it is short)."
+            )
     return "\n".join(parts)
 
 
@@ -2137,15 +2158,95 @@ def cmd_status(ws, args):
     state = load_state(ws)
     cfg = load_config(ws)
     short_hash = state.get("spec_hash", "")[:12] or "none"
-    pending = _pending_command(state)
+    pending = _one_line_directive(ws, state, cfg)
+    stage = state["stage"]
+    path = " -> ".join(
+        f"[{s}]" if s == stage else s for s in STAGE_ORDER
+    )
     print(f"Loop:      {state['loop']}")
-    print(f"Stage:     {state['stage']}")
+    print(f"Stage:     {stage}")
+    print(f"Path:      {path}")
     print(f"Bolt:      {state['bolt']}")
     print(f"Round:     {state['proto_round']}")
     print(f"Retries:   {state['retries']}/{cfg['max_retries']}")
     print(f"Breaker:   {'TRIPPED' if state['circuit_broken'] else 'ok'}")
     print(f"Spec hash: {short_hash}")
     print(f"Pending:   {pending}")
+
+
+def _suggest_gates(root):
+    """Detect the repo's stack and return ([(name, cmd)], stack_label).
+
+    Read-only and best-effort: a stack that cannot be detected returns blank
+    commands, and a blank gate is "not configured" (exit 4), never a pass.
+    """
+    pkg = root / "package.json"
+    if pkg.exists():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8"))
+            scripts = data.get("scripts") if isinstance(data, dict) else {}
+            scripts = scripts if isinstance(scripts, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            scripts = {}
+        return [
+            ("Lint", "npm run lint" if "lint" in scripts else ""),
+            ("Tests", "npm test" if "test" in scripts else ""),
+            ("Build", "npm run build" if "build" in scripts else ""),
+        ], "Node (package.json)"
+    if (root / "go.mod").exists():
+        return [
+            ("Lint", "go vet ./..."),
+            ("Tests", "go test ./..."),
+            ("Build", "go build ./..."),
+        ], "Go (go.mod)"
+    if (root / "Cargo.toml").exists():
+        return [
+            ("Lint", "cargo clippy -- -D warnings"),
+            ("Tests", "cargo test"),
+            ("Build", "cargo build"),
+        ], "Rust (Cargo.toml)"
+    pyproject = root / "pyproject.toml"
+    py_files = [root / n for n in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")]
+    if any(p.exists() for p in py_files) or (root / "tests").is_dir():
+        try:
+            text = pyproject.read_text(encoding="utf-8") if pyproject.exists() else ""
+        except OSError:
+            text = ""
+        lint = "ruff check ." if "ruff" in text else "{python} -m compileall -q ."
+        if "pytest" in text:
+            tests = "{python} -m pytest -q"
+        elif (root / "tests").is_dir():
+            tests = "{python} -m unittest discover -s tests"
+        else:
+            tests = ""
+        return [("Lint", lint), ("Tests", tests), ("Build", "{python} -m compileall -q .")], "Python"
+    makefile = root / "Makefile"
+    if makefile.exists():
+        try:
+            text = makefile.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+
+        def target(name):
+            return f"make {name}" if re.search(rf"^{name}\s*:", text, re.M) else ""
+
+        return [
+            ("Lint", target("lint")),
+            ("Tests", target("test") or target("tests")),
+            ("Build", target("build")),
+        ], "Make (Makefile)"
+    return [("Lint", ""), ("Tests", ""), ("Build", "")], "no known stack"
+
+
+def cmd_gates(ws, args):
+    # read-only, like status and doctor: allowed in worker mode
+    suggestions, stack = _suggest_gates(ws.repo_root)
+    print(f"Suggested gates for {stack}:")
+    for name, cmd in suggestions:
+        print(f'  {{"name": "{name}", "cmd": "{cmd}"}}')
+    print("")
+    print('Paste into .prumo/config.json under "gates". Nothing was written.')
+    print('A blank cmd is "not configured": gate exits 4 and no retry is consumed.')
 
 
 def cmd_doctor(ws, args):
@@ -2359,16 +2460,53 @@ def cmd_doctor(ws, args):
         sys.exit(EXIT_FAIL)
 
 
+def _core_questions():
+    """The questions the human answers in core.json, one line each."""
+    return [
+        ("project", "what is this project called?"),
+        ("about", "what is this project — identity, not a feature list?"),
+        ("solves", "what pain justifies this project, and for whom?"),
+        ("innermost_core", "what survives every cut of the stripping test?"),
+        ("inspirations[0]",
+         "name / what / why / take / leave — one reference that inspires it, with the why"),
+        ("anti_inspirations[0]",
+         "refuses / because — what it refuses to become, and why"),
+    ]
+
+
 def cmd_core(ws, args):
     """Validate the project core, or stamp core.json and render core.md from it."""
+    if getattr(args, "init", False):
+        # --init writes the human-owned core file: refused in worker mode.
+        check_worker_guard()
+        if ws.core_json_path.exists():
+            die(
+                "core --init: .prumo/core.json already exists — edit it, or run "
+                "core --render-md when it is complete.",
+                EXIT_FAIL,
+            )
+        template = ws.templates_dir / "core.json"
+        if not template.exists():
+            die(
+                "core --init: .prumo/templates/core.json is missing — reinstall the tooling.",
+                EXIT_FAIL,
+            )
+        shutil.copyfile(str(template), str(ws.core_json_path))
+        audit(ws, "CORE_INIT")
+        print("core: created .prumo/core.json from the template. Answer these, then render:")
+        for key, question in _core_questions():
+            print(f"  {key:<20} {question}")
+        print("  written_at, approved_by, last_revised are stamped by the render command.")
+        print(f'Then run: {py_launcher()} .prumo/prumo.py core --render-md --approved-by "<your name>"')
+        return
+
     if getattr(args, "render_md", False):
         # --render-md writes the human-owned core files: refused in worker mode.
         check_worker_guard()
-        # The stamp is a state-visible human decision, so it obeys the same
-        # stale-state rule as every other mutating command. A workspace with no
-        # state.json at all still renders: load_state is skipped there.
-        if ws.state_path.exists():
-            require_fresh_poll(ws, load_state(ws))
+        # No fresh-poll requirement here on purpose: the core is the human's
+        # file, not machine state. The stale-state rule exists so the machine
+        # never acts on state the orchestrator has not seen; it must not gate
+        # a human editing their own core before the first `next`.
         cfg = load_config(ws)
         approver = require_approver(ws, args, cfg)
         if not ws.core_json_path.exists():
@@ -2439,24 +2577,6 @@ def cmd_core(ws, args):
     for e in errors:
         sys.stderr.write(f"error: {e}\n")
     sys.exit(EXIT_FAIL)
-
-
-def _pending_command(state):
-    stage = state["stage"]
-    if state.get("circuit_broken"):
-        return "CIRCUIT_BREAKER (run 'reset-breaker' or 'steer')"
-    table = {
-        "SEED": "WAIT_HUMAN: fill 00_seed.md and run 'seed'",
-        "CHOOSE_SCOPE": "WAIT_HUMAN: run 'choose --option X'",
-        "PROTO_CHECK": "WAIT_HUMAN: run 'proto --action refine|pivot|lock'",
-        "SPEC_APPROVAL": "WAIT_HUMAN: run 'approve-spec'",
-        "BOLT_CHECK": "WAIT_HUMAN: run 'next-bolt', 'steer', or 'finish-build'",
-        "DEPLOY_CONFIRM": "WAIT_HUMAN: run 'confirm-deploy --tag V'",
-        "CLOSE_LOOP": "WAIT_HUMAN: run 'close-loop [--next]'",
-        "GATE": f"RUN_LOCAL: {py_launcher()} .prumo/prumo.py gate",
-        "DONE": "DONE",
-    }
-    return table.get(stage, f"DISPATCH_WORKER [{stage}] then 'advance'")
 
 
 # --------------------------------------------------------------------------- #
@@ -2879,6 +2999,119 @@ def build_next_json(ws, state, cfg, text_msg):
     return out
 
 
+WAIT_HUMAN_STAGES = {
+    "SEED", "CHOOSE_SCOPE", "PROTO_CHECK", "SPEC_APPROVAL",
+    "BOLT_CHECK", "DEPLOY_CONFIRM", "CLOSE_LOOP",
+}
+
+
+def _resolve_placeholders(cmd):
+    """Fill the placeholders a human can fill from the shell, and mark the rest.
+
+    `{approver}` resolves from PRUMO_APPROVER; everything else ({feedback},
+    {tag}, {url}) is what the user is about to type, so it is shown as
+    `<feedback>` rather than left as a brace the user must guess at.
+    """
+    if not cmd:
+        return cmd
+    name = os.environ.get("PRUMO_APPROVER", "").strip()
+    cmd = cmd.replace("{approver}", f'"{name}"' if name else '"<your name>"')
+    for key in ("feedback", "tag", "url"):
+        cmd = cmd.replace("{" + key + "}", f"<{key}>")
+    return cmd
+
+
+def _format_question_text(q):
+    """Render one WAIT_HUMAN question as the numbered text a human can act on."""
+    lines = [f"WAIT_HUMAN: {q.get('text', '')}"]
+    for i, opt in enumerate(q.get("options") or [], 1):
+        label = opt.get("label", "")
+        if opt.get("recommended"):
+            label += " (recommended)"
+        lines.append(f"  {i}. {label}")
+        desc = opt.get("description") or ""
+        if desc:
+            lines.append(f"     {desc}")
+        cmd = _resolve_placeholders(opt.get("command"))
+        lines.append(f"     run: {cmd}" if cmd else "     no command: answer in conversation")
+    missing = q.get("missing_fields") or []
+    if missing:
+        lines.append("  Still missing:")
+        for entry in missing:
+            lines.append(f"    - {entry}")
+    return "\n".join(lines)
+
+
+def _human_brief(stage, state):
+    """The 6 lines a hand-driving human needs before the worker brief.
+
+    The worker brief forbids `next`/`advance` and names a role the human is
+    not told to play. This block says the role, the file to write, and the
+    command that returns them to the orchestrator.
+    """
+    role, outputs = ROLE_OUTPUTS[stage]
+    outputs = (outputs
+               .replace("loop_XX", f"loop_{state['loop']:02d}")
+               .replace("bolt_XX", f"bolt_{state['bolt']:02d}"))
+    return (
+        f"DISPATCH_WORKER [{stage}] — you are the {role} for this step.\n"
+        "\n"
+        f"Write: {outputs}\n"
+        f"Then run: {py_launcher()} .prumo/prumo.py advance\n"
+        "\n"
+        "You are driving Prumo by hand, so you play both roles: do the work as the\n"
+        f"{role}, then return to the orchestrator to advance. The worker brief below is\n"
+        "what a subagent would receive; its \"never run next/advance\" law binds the\n"
+        "worker, not you."
+    )
+
+
+def _one_line_directive(ws, state, cfg):
+    """A single line naming the next directive, for chained text and JSON `message`.
+
+    This is the single source of truth for the text summary: `_next_text` uses
+    the same branches, so a chained summary can never disagree with `next`.
+    """
+    stage = state["stage"]
+
+    if state.get("circuit_broken"):
+        le = ws.artifact("last_error.txt")
+        target = str(le.relative_to(ws.repo_root)) if le.exists() else "last_error.txt"
+        return f"CIRCUIT_BREAKER — see {target}"
+
+    if stage == "DONE":
+        return "DONE — the loop is complete and archived"
+
+    if stage == "GATE":
+        blank_gates = _unconfigured_gates(cfg)
+        blank_plugins = _unconfigured_plugins(cfg)
+        if not cfg["gates"] or blank_gates or blank_plugins:
+            if blank_gates:
+                return (f"WAIT_HUMAN — Configure gates in .prumo/config.json "
+                        f"(gate '{blank_gates[0]}' has no command)")
+            if blank_plugins:
+                return (f"WAIT_HUMAN — Configure plugins in .prumo/config.json "
+                        f"(plugin '{blank_plugins[0]}' has no command)")
+            return "WAIT_HUMAN — Configure gates in .prumo/config.json (gates list is empty)"
+        return f"RUN_LOCAL — run: {py_launcher()} .prumo/prumo.py gate"
+
+    if stage in WAIT_HUMAN_STAGES:
+        q, _artifacts = compute_question(ws, state, cfg)
+        if not q:
+            return "WAIT_HUMAN"
+        rec = next((o for o in q.get("options") or [] if o.get("recommended")), None)
+        cmd = _resolve_placeholders((rec or {}).get("command"))
+        text = q.get("text", "")
+        return f"WAIT_HUMAN — {text} [recommended: {cmd}]" if cmd else f"WAIT_HUMAN — {text}"
+
+    if stage in ROLE_OUTPUTS:
+        if worker_runner_configured(cfg):
+            return f"RUN_LOCAL — run: {py_launcher()} .prumo/prumo.py run-worker"
+        return f"DISPATCH_WORKER [{stage}] — role {ROLE_OUTPUTS[stage][0]}"
+
+    return stage
+
+
 def _next_text(ws, state, cfg):
     """The plain-text output of `next` (exactly what humans see)."""
     stage = state["stage"]
@@ -2891,37 +3124,50 @@ def _next_text(ws, state, cfg):
         return msg
 
     if stage == "SEED":
-        return "WAIT_HUMAN: Fill .prumo/artifacts/00_seed.md and run 'seed'"
-    if stage == "CHOOSE_SCOPE":
-        return "WAIT_HUMAN: Review 01_sinais.md and run 'choose --option X'"
-    if stage == "PROTO_CHECK":
-        return "WAIT_HUMAN: Test prototype and run 'proto --action refine|pivot|lock'"
-    if stage == "SPEC_APPROVAL":
-        return "WAIT_HUMAN: Review 03_intent.md & 04_spec.md and run 'approve-spec'"
-    if stage == "BOLT_CHECK":
-        return "WAIT_HUMAN: Inspect 05_evidence.md & 06_review.md; run 'next-bolt', 'steer', or 'finish-build'"
-    if stage == "DEPLOY_CONFIRM":
-        return "WAIT_HUMAN: Execute deploy and run 'confirm-deploy [--tag V]'"
-    if stage == "CLOSE_LOOP":
-        return "WAIT_HUMAN: Run 'close-loop [--next]' to archive loop_%02d" % state["loop"]
+        # The core gates the seed. Text mode used to say "fill the seed and run
+        # seed", which the CLI then refused; ask the machine what is actually
+        # missing so the first instruction is the true one.
+        q, _artifacts = compute_question(ws, state, cfg)
+        if q and q.get("phase") == "CORE_INTERVIEW":
+            errors = q.get("missing_core_fields") or ["core.json and core.md are missing"]
+            lines = ["WAIT_HUMAN: Define the project core first (CORE_INTERVIEW)."]
+            lines.extend(f"  {entry}" for entry in errors[:3])
+            if len(errors) > 3:
+                lines.append(
+                    f"  ... and {len(errors) - 3} more (run `core --check` for the full list)"
+                )
+            lines += [""]
+            if not ws.core_json_path.exists():
+                lines += [
+                    "  Start with:",
+                    f"    {py_launcher()} .prumo/prumo.py core --init",
+                ]
+            lines += [
+                "  Fill .prumo/core.json, then:",
+                f'    {py_launcher()} .prumo/prumo.py core --render-md --approved-by "<your name>"',
+            ]
+            return "\n".join(lines)
+        return _format_question_text(q) if q else (
+            "WAIT_HUMAN: Fill .prumo/artifacts/00_seed.md and run 'seed'")
+
+    if stage in WAIT_HUMAN_STAGES:
+        q, _artifacts = compute_question(ws, state, cfg)
+        return _format_question_text(q) if q else f"WAIT_HUMAN: {stage}"
+
     if stage == "GATE":
-        blank_gates = _unconfigured_gates(cfg)
-        blank_plugins = _unconfigured_plugins(cfg)
-        if not cfg["gates"] or blank_gates or blank_plugins:
-            if blank_gates:
-                return f"WAIT_HUMAN: Configure gates in .prumo/config.json (gate '{blank_gates[0]}' has no command)"
-            if blank_plugins:
-                return f"WAIT_HUMAN: Configure plugins in .prumo/config.json (plugin '{blank_plugins[0]}' has no command)"
-            return "WAIT_HUMAN: Configure gates in .prumo/config.json (gates list is empty)"
-        return f"RUN_LOCAL: {py_launcher()} .prumo/prumo.py gate"
+        return _one_line_directive(ws, state, cfg).replace("RUN_LOCAL — run: ", "RUN_LOCAL: ")
+
     if stage == "DONE":
         return "DONE"
-    if stage in ("SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"):
+
+    if stage in ROLE_OUTPUTS:
         if worker_runner_configured(cfg):
             # Mirror build_next_json: a configured headless runner makes the
             # worker dispatch a local command, not a sub-session dispatch.
             return f"RUN_LOCAL: {py_launcher()} .prumo/prumo.py run-worker"
-        return dispatch_prompt(stage, state, cfg, ws)
+        return (_human_brief(stage, state)
+                + "\n\n--- worker brief (verbatim) ---\n\n"
+                + dispatch_prompt(stage, state, cfg, ws))
     return f"UNKNOWN stage: {stage}"
 
 
@@ -2931,7 +3177,9 @@ def cmd_next(ws, args):
     cfg = load_config(ws)
     text = _next_text(ws, state, cfg)
     if getattr(args, "json", False):
-        payload = build_next_json(ws, state, cfg, text)
+        # `message` is a one-line summary; `prompt` carries the verbatim worker
+        # brief. Sending the human brief to an orchestrator would only confuse it.
+        payload = build_next_json(ws, state, cfg, _one_line_directive(ws, state, cfg))
         # The orchestrator has now observed this exact state: re-arm mutation.
         # Persisted without a bump (observing is not a transition) and after the
         # payload is built, so the payload never reflects the bookkeeping.
@@ -2945,28 +3193,10 @@ def cmd_next(ws, args):
 def _chained_summary(ws, state, cfg):
     """One plain-language line naming what the next directive is.
 
-    Derived from build_next_json so the text summary can never disagree with
-    the JSON payload. Returns "" when there is nothing to summarize.
+    Shares `_one_line_directive` with `_next_text`, so the chained summary can
+    never disagree with what `next` would print.
     """
-    payload = build_next_json(ws, state, cfg, "")
-    directive = payload.get("directive", "")
-    if directive == "WAIT_HUMAN":
-        q = payload.get("question") or {}
-        opts = [o for o in q.get("options", []) if o.get("recommended")]
-        if opts:
-            cmd = (opts[0].get("command") or "").strip()
-            return f"WAIT_HUMAN — {q.get('text', '')} [recommended: {cmd}]" if cmd \
-                else f"WAIT_HUMAN — {q.get('text', '')}"
-        return f"WAIT_HUMAN — {q.get('text', '')}" if q else "WAIT_HUMAN"
-    if directive == "RUN_LOCAL":
-        return f"RUN_LOCAL — run: {payload.get('command', '')}"
-    if directive == "DISPATCH_WORKER":
-        return f"DISPATCH_WORKER [{payload.get('stage', '')}] — role {payload.get('role', '')}"
-    if directive == "CIRCUIT_BREAKER":
-        return "CIRCUIT_BREAKER — see " + str(payload.get("error_file") or "last_error.txt")
-    if directive == "DONE":
-        return "DONE — the loop is complete and archived"
-    return directive or ""
+    return _one_line_directive(ws, state, cfg)
 
 
 def emit_chained(ws, state, cfg, text_msg):
@@ -3001,16 +3231,14 @@ def emit_chained(ws, state, cfg, text_msg):
                 print(f"Next: {summary}")
     except (Exception, SystemExit):
         return
-    # The orchestrator received the next step in-band, so it has observed the
-    # current state: record the poll WITHOUT bumping state_version (observing
-    # is not a transition). This is what keeps chaining usable — without it the
-    # very next command would be refused as stale. Written after the directive
-    # is printed so a printing failure never leaves the poll recorded for a
-    # directive the orchestrator never saw.
-    #
-    # A command without --json has NOT been given the directive: there the poll
-    # stays where it is, so the next mutating command must wait for `next`.
-    if state is not None and as_json:
+    # The directive was printed, so the human (or orchestrator) has observed
+    # the current state: record the poll WITHOUT bumping state_version
+    # (observing is not a transition). This is what keeps chaining usable —
+    # without it the very next command is refused as stale, which is exactly
+    # what a human following the printed "Next:" line hit. Written after the
+    # directive is printed so a printing failure never records a poll for a
+    # directive nobody saw.
+    if state is not None:
         try:
             mark_polled(ws, state)
         except (Exception, SystemExit):
@@ -3065,7 +3293,9 @@ def cmd_choose(ws, args):
     option = args.option.strip()
     m = re.fullmatch(r"(?:Option\s+)?([A-Z])", option, re.I)
     if not m:
-        die(f"choose: --option must be like 'A' or 'Option A', got '{option}'", EXIT_FAIL)
+        # Never echo the raw value: it is user input and may contain shell
+        # metacharacters that a copy-pasted error message would re-execute.
+        die("choose: --option must be a single letter like 'A' or 'Option A'.", EXIT_FAIL)
     letter = m.group(1).upper()
     opt_heading = f"### Option {letter}:"
     sinais_path = ws.artifact("01_sinais.md")
@@ -4730,10 +4960,23 @@ def build_parser():
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     sub.add_parser("doctor", help="Run health checks on the workspace.")
+    sub.add_parser(
+        "gates",
+        help="Suggest lint/test/build gate commands for this repo (read-only).",
+        description=(
+            "Inspect the repository (package.json, go.mod, Cargo.toml, pyproject.toml, "
+            "Makefile, tests/) and print candidate gate commands to paste into "
+            ".prumo/config.json. Read-only: nothing is written. A stack that cannot be "
+            "detected yields blank commands, and a blank gate is 'not configured' (exit 4), "
+            "never a pass."
+        ),
+    )
     s = chain_json(sub.add_parser(
         "core", help="Validate the project core, or render core.md from core.json."))
     s.add_argument("--check", action="store_true",
                    help="Validate .prumo/core.json and .prumo/core.md (the default).")
+    s.add_argument("--init", action="store_true",
+                   help="Create .prumo/core.json from the template and print the questions to answer.")
     s.add_argument("--render-md", dest="render_md", action="store_true",
                    help="Stamp core.json approval metadata and deterministically render core.md.")
     s.add_argument("--approved-by", default=None, dest="approved_by")
@@ -4745,6 +4988,7 @@ COMMANDS = {
     "status": cmd_status,
     "rework": cmd_rework,
     "doctor": cmd_doctor,
+    "gates": cmd_gates,
     "next": cmd_next,
     "advance": cmd_advance,
     "run-worker": cmd_run_worker,

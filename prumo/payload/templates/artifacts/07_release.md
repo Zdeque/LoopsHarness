@@ -60,7 +60,7 @@ git revert <release_commit_sha>
 
 ---
 
-## 4. Human Deploy Confirmation (Required to Unlock `MEASURE`)
+## 4. Human Deploy Confirmation (Required before `MEASURE`)
 <!-- Populated automatically when you run `python .prumo/prumo.py confirm-deploy --tag "<version>"` -->
 
 - **Decision:** `PENDING` <!-- PENDING | DEPLOYED -->

@@ -150,11 +150,11 @@ class PrumoTestCase(unittest.TestCase):
         return r
 
     def must_mutate(self, *args, env_extra=None):
-        """Run a state-mutating command the way an orchestrator does: poll, then act.
+        """Run a state-mutating command, polling first for isolation.
 
-        A mutating command without `--json` does not record a poll (the
-        orchestrator has not seen the new state), so the next mutation must
-        wait for `next`. Passing `--json` already records the poll.
+        A chained text directive now records the poll too (the human saw it),
+        so polling here is belt-and-braces: each mutation starts from a state
+        the orchestrator has observed, whatever the previous command printed.
         """
         if "--json" not in args:
             self.must("next")
@@ -703,14 +703,17 @@ class TestLoopsFlow(PrumoTestCase):
         self.assertEqual(r.returncode, 0, f"status should be allowed in worker mode: {r.stderr}")
 
     def test_next_after_install_prints_wait_human(self):
-        # fresh install: next prints WAIT_HUMAN for SEED
+        # fresh install: the first instruction is the core interview, because
+        # `seed` refuses until the core validates. Text mode must not send the
+        # user to the seed first (it did, and seed bounced them).
         r = self.run_cmd("next")
         first_line = r.stdout.splitlines()[0] if r.stdout else ""
         self.assertEqual(
             first_line,
-            "WAIT_HUMAN: Fill .prumo/artifacts/00_seed.md and run 'seed'",
-            f"expected WAIT_HUMAN line, got: {first_line!r}",
+            "WAIT_HUMAN: Define the project core first (CORE_INTERVIEW).",
+            f"expected the core interview first, got: {first_line!r}",
         )
+        self.assertIn("core --init", r.stdout)
 
     def test_full_second_loop_archives(self):
         # complete loop 1
@@ -1308,9 +1311,11 @@ class TestChainedDirectiveTotality(unittest.TestCase):
         state["stage"] = "BUILD"
         cfg = dict(prumo_core.DEFAULT_CONFIG)
         old_build = prumo_core.build_next_json
+        old_line = prumo_core._one_line_directive
         old_args = prumo_core._ARGS
         try:
             prumo_core.build_next_json = self._broken
+            prumo_core._one_line_directive = self._broken
             for json_mode in (False, True):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
@@ -1319,6 +1324,7 @@ class TestChainedDirectiveTotality(unittest.TestCase):
                 self.assertEqual(buf.getvalue(), "", "a broken builder must print nothing")
         finally:
             prumo_core.build_next_json = old_build
+            prumo_core._one_line_directive = old_line
             prumo_core._ARGS = old_args
 
     def test_emit_chained_survives_builder_exit(self):
@@ -1527,31 +1533,41 @@ class TestStateVersioning(PrumoTestCase):
 
     # --- stale rejection ---------------------------------------------------
 
-    def test_second_mutation_without_poll_is_refused(self):
+    def test_text_directive_arms_the_next_mutation(self):
+        """A printed directive is a poll: the next mutation runs without `next`."""
         self.fill_seed()
         self.must("next")
-        self.must("seed")  # no --json: the orchestrator got no next step
+        r = self.must("seed")  # no --json: the human got the next step in text
+        self.assertIn("Next: DISPATCH_WORKER [SCAN]", r.stdout)
         version, polled = self.versions()
-        self.assertEqual((version, polled), (version, version - 1))
-        r = self.run_cmd("advance")
-        self.assert_stale(r, "advance after an unpolled seed")
-        self.assertIn(
-            f"STALE_STATE: state_version is {version} (last polled {polled}).", r.stderr
-        )
-        # nothing moved
-        self.assertEqual(load_state(self.target)["stage"], "SCAN")
-        # `next` re-arms it
-        self.must("next")
-        self.assertEqual(self.versions()[1], self.versions()[0])
+        self.assertEqual((version, polled), (version, version),
+                         "a printed directive must record the poll")
+        # the very next mutation is allowed: no manual poll in between
         self.fill_sinais()
         self.must("advance")
         self.assertEqual(load_state(self.target)["stage"], "CHOOSE_SCOPE")
 
+    def test_unpolled_state_is_refused(self):
+        """The guard still refuses a state the orchestrator never observed."""
+        self.fill_seed()
+        state = load_state(self.target)
+        state["last_polled_version"] = 0
+        write_state(self.target, state)
+        r = self.run_cmd("seed")
+        self.assert_stale(r, "seed on an unpolled state")
+        self.assertEqual(load_state(self.target)["stage"], "SEED")
+        # `next` re-arms it
+        self.must("next")
+        self.assertEqual(self.versions()[1], self.versions()[0])
+        self.must("seed")
+        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+
     def test_stale_refusal_precedes_stage_and_validation(self):
         """The stale guard runs before any stage or artifact validation."""
-        self.fill_seed()
-        self.must("next")
-        self.must("seed")
+        state = load_state(self.target)
+        state["stage"] = "SCAN"
+        state["last_polled_version"] = 0
+        write_state(self.target, state)
         # `choose` is valid in CHOOSE_SCOPE, but SCAN is the current stage:
         # without the guard this would report a stage error.
         r = self.run_cmd("choose", "--option", "A")
@@ -1559,7 +1575,12 @@ class TestStateVersioning(PrumoTestCase):
         self.assertNotIn("invalid in stage", r.stderr)
 
     def test_every_mutating_command_is_gated(self):
-        """Each mutating command refuses a stale state before doing anything."""
+        """Each mutating command refuses a stale state before doing anything.
+
+        `core --render-md` is deliberately exempt: the core is the human's
+        file, not machine state, so a human may render it before the first
+        `next` (see cmd_core).
+        """
         cases = [
             (("seed",), "SEED"),
             (("choose", "--option", "A"), "CHOOSE_SCOPE"),
@@ -1574,7 +1595,6 @@ class TestStateVersioning(PrumoTestCase):
             (("reset-breaker",), "BUILD"),
             (("close-loop",), "CLOSE_LOOP"),
             (("rework", "--feedback", "x"), "SPEC_APPROVAL"),
-            (("core", "--render-md", "--approved-by", "Test Human"), "SEED"),
         ]
         for args, stage in cases:
             state = load_state(self.target)
@@ -1639,15 +1659,16 @@ class TestStateVersioning(PrumoTestCase):
         version, polled = self.versions()
         self.assertEqual(polled, version)
 
-    def test_text_mode_does_not_record_the_poll(self):
-        """A text-mode run gets a summary, not a directive: the poll stays."""
+    def test_text_mode_records_the_poll(self):
+        """A text-mode run prints the directive, so the poll is recorded."""
         self.fill_seed()
         self.must("next")
         version, polled = self.versions()
         self.must("seed")
         new_version, new_polled = self.versions()
         self.assertEqual(new_version, version + 1)
-        self.assertEqual(new_polled, polled, "text mode must not record a poll")
+        self.assertEqual(new_polled, new_version,
+                         "a printed text directive must record the poll")
 
     def test_gate_that_cannot_run_does_not_consume_the_poll(self):
         cfg_path = self.target / ".prumo" / "config.json"

@@ -69,7 +69,7 @@
 
 ---
 
-## 5. Human Scope Decision (Required to Unlock `PROTOTYPE`)
+## 5. Human Scope Decision (Required before `PROTOTYPE`)
 <!-- Populated automatically by `python .prumo/prumo.py choose --option "<ID>" --notes "..."` -->
 
 - **Selected Option:** `PENDING`
