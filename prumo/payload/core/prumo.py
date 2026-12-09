@@ -19,8 +19,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # --------------------------------------------------------------------------- #
 # Constants and default configuration
@@ -2926,6 +2927,9 @@ def compute_question(ws, state, cfg):
                 _opt("Amend the spec", False,
                      "Correct the frozen contract before the next build pass commits to it.",
                      _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
+                _opt("Drop and start the next run", False,
+                     "Archive this run as dropped and reseed the next loop; product files stay untouched unless --revert is explicitly added.",
+                     _cmd_str("drop --next --reason \"{feedback}\" --approved-by {approver}")),
             ]
         else:
             text = (f"Build pass {state['bolt']:02d} passed gate and review; "
@@ -2938,6 +2942,9 @@ def compute_question(ws, state, cfg):
                      _cmd_str("close-loop --approved-by {approver}")),
                 _opt("Steer with feedback", False, "Send the same build pass back with steering notes.",
                      _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
+                _opt("Drop and start the next run", False,
+                     "Archive this run as dropped and reseed the next loop; product files stay untouched unless --revert is explicitly added.",
+                     _cmd_str("drop --next --reason \"{feedback}\" --approved-by {approver}")),
             ]
         opts.sort(key=lambda o: not o["recommended"])
         return {"text": text,
@@ -4621,11 +4628,568 @@ def cmd_rework(ws, args):
                  f"{stage_label(stage)} -> {stage_label(target)} (rework: rewrite {outputs} incorporating human_feedback.md)")
 
 
-def _clear_closed_loop_state(state):
+def _clear_archived_loop_state(state):
     state["spec_hash"] = ""
     state["bolt_base"] = ""
     state["baseline"] = {}
     state["sealed_files"] = []
+
+
+def _archive_loop_contract_files(ws, hist, command):
+    """Move the loop artifact set into history, leaving unknown files behind."""
+    if ws.artifacts_dir.exists():
+        for name in list(ARTIFACT_FILES) + ["last_error.txt", "human_feedback.md"]:
+            src = ws.artifact(name)
+            if src.exists():
+                shutil.move(str(src), str(hist / name))
+        for dirname in ("bolts", "evidence"):
+            src = ws.artifacts_dir / dirname
+            if src.exists():
+                shutil.move(str(src), str(hist / dirname))
+        if ws.artifacts_dir.exists():
+            for item in ws.artifacts_dir.iterdir():
+                warn(
+                    f"{command}: leaving non-contract artifact "
+                    f"{item.relative_to(ws.repo_root)} out of the archive"
+                )
+
+
+def _archive_core_copies(ws, hist, command):
+    """Copy the governing core into a loop archive. The live core stays live."""
+    for src in (ws.core_md_path, ws.core_json_path):
+        try:
+            if src.exists():
+                shutil.copy2(str(src), str(hist / src.name))
+        except OSError as exc:
+            sys.stderr.write(f"warning: {command}: could not archive {src.name} ({exc})\n")
+
+
+# --------------------------------------------------------------------------- #
+# drop archive representation and opt-in revert
+# --------------------------------------------------------------------------- #
+
+def _git_inside_work_tree(ws):
+    """True when the repo root is inside a usable git work tree."""
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=ws.repo_root, capture_output=True, text=True,
+        )
+        return r.returncode == 0 and r.stdout.strip() == "true"
+    except OSError:
+        return False
+
+
+def _git_untracked_non_prumo_paths(ws):
+    """Untracked, non-ignored product paths, or None when git cannot report them."""
+    if not _git_inside_work_tree(ws):
+        return None
+    try:
+        r = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+            cwd=ws.repo_root, capture_output=True, text=True,
+        )
+    except OSError:
+        return None
+    if r.returncode != 0:
+        return None
+    return sorted(
+        p for p in r.stdout.split("\0")
+        if p and p != ".prumo" and not p.startswith(".prumo/")
+    )
+
+
+def _drop_change_facts(ws, state):
+    """Collect the git facts drop needs for archiving and ownership checks."""
+    in_git = _git_inside_work_tree(ws)
+    base = state.get("bolt_base", "")
+    head = _git_head(ws) if in_git else ""
+    changed = None
+    if in_git and base:
+        changed = _git_changed_paths(ws, base)
+    allowed = _parse_bolt_allowed_files(ws, state["bolt"])
+    out_of_scope = []
+    if isinstance(changed, list):
+        out_of_scope = [p for p in changed if not _path_allowed(p, allowed)]
+    return {
+        "in_git": in_git,
+        "bolt": state["bolt"],
+        "bolt_base": base,
+        "head": head,
+        "changed": changed,
+        "allowed": allowed,
+        "out_of_scope": out_of_scope,
+    }
+
+
+def _validate_drop_revert(ws, cfg, facts, force):
+    """Validate the destructive half of drop. Returns overridden ambiguities.
+
+    --force makes ambiguity explicit; it does not create a git boundary where
+    none exists. Without bolt_base the only defined fallback is the current
+    HEAD, which can revert uncommitted work but can never undo committed work
+    from an unknown bolt start.
+    """
+    fatal = []
+    ambiguous = []
+    if not facts["in_git"]:
+        fatal.append("git is unavailable, so no reversible product diff can be established")
+    if not facts["bolt_base"]:
+        if facts["head"]:
+            ambiguous.append(
+                "state.json has no bolt_base; a forced revert can use only the current HEAD "
+                "as its boundary and cannot undo bolt work that was already committed"
+            )
+        else:
+            fatal.append("state.json has no bolt_base and the repository has no HEAD commit")
+    elif facts["changed"] is None:
+        fatal.append("git cannot enumerate changes since the recorded bolt_base")
+    if not cfg.get("scope_check", False):
+        ambiguous.append("scope_check is disabled")
+    if facts["out_of_scope"]:
+        shown = ", ".join(facts["out_of_scope"][:8])
+        if len(facts["out_of_scope"]) > 8:
+            shown += f", and {len(facts['out_of_scope']) - 8} more"
+        if facts.get("bolt"):
+            scope = f"build pass {facts['bolt']:02d}'s declared scope"
+        else:
+            scope = "the current build pass scope"
+        ambiguous.append(
+            f"{len(facts['out_of_scope'])} changed path(s) fall outside {scope}: {shown}"
+        )
+    if fatal:
+        die(
+            "drop --revert: cannot establish a safe revert boundary: "
+            + "; ".join(fatal)
+            + ". Omit --revert to archive without touching product files.",
+            EXIT_FAIL,
+        )
+    if ambiguous and not force:
+        die(
+            "drop --revert: refusing ambiguous ownership: "
+            + "; ".join(ambiguous)
+            + ". Re-run with --force only if you accept reverting every archived "
+            "non-.prumo change from the available boundary, or omit --revert.",
+            EXIT_FAIL,
+        )
+    for msg in ambiguous:
+        warn(f"drop --revert: --force overriding ambiguous ownership: {msg}")
+    return ambiguous
+
+
+def _safe_repo_relative_path(path):
+    """True for the normalized relative paths git is expected to emit."""
+    if not path:
+        return False
+    p = PurePosixPath(path)
+    if p.is_absolute():
+        return False
+    return all(part not in ("", ".", "..") for part in p.parts)
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_product_diff_patch(ws, diff_base, out_path):
+    """Write the tracked product diff since diff_base, excluding .prumo/."""
+    cmd = [
+        "git", "diff", "--binary", "--full-index", "--no-ext-diff",
+        diff_base, "--", ".", ":(exclude).prumo",
+    ]
+    try:
+        with open(out_path, "wb") as out:
+            r = subprocess.run(
+                cmd, cwd=ws.repo_root, stdout=out, stderr=subprocess.PIPE,
+            )
+    except OSError as exc:
+        return str(exc)
+    if r.returncode != 0:
+        detail = r.stderr.decode("utf-8", errors="replace").strip()
+        return detail or f"git diff exited {r.returncode}"
+    return ""
+
+
+def _copy_drop_untracked_files(ws, untracked, staging):
+    """Copy untracked product files into the archive staging area.
+
+    Git patches do not represent untracked files. Copies plus manifest hashes
+    make them recoverable instead of silently absent from the drop archive.
+    """
+    copies = []
+    errors = []
+    files_root = staging / "dropped_files"
+    for rel in untracked or []:
+        if not _safe_repo_relative_path(rel):
+            errors.append(f"{rel}: unsafe repository-relative path")
+            continue
+        src = ws.repo_root / rel
+        dest = files_root / rel
+        archive_path = f"dropped_files/{rel}"
+        try:
+            if src.is_symlink():
+                target = os.readlink(src)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(target, dest)
+                copies.append({
+                    "path": rel,
+                    "archive_path": archive_path,
+                    "type": "symlink",
+                    "target": target,
+                })
+            elif src.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest, follow_symlinks=False)
+                copies.append({
+                    "path": rel,
+                    "archive_path": archive_path,
+                    "type": "file",
+                    "bytes": dest.stat().st_size,
+                    "sha256": _sha256_file(dest),
+                })
+            else:
+                errors.append(f"{rel}: not a regular file or symlink")
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
+    return copies, errors
+
+
+def _prepare_drop_representation(ws, state, planned, reason, approver, args, facts, ambiguities, staging):
+    """Write dropped.patch, untracked-file copies, and dropped_manifest.json."""
+    patch_path = staging / "dropped.patch"
+    base = facts["bolt_base"]
+    head = facts["head"]
+    diff_base = base or head
+    diff_base_source = "bolt_base" if base else ("head_fallback" if head else "none")
+    notes = []
+
+    if facts["in_git"] and diff_base:
+        patch_error = _write_product_diff_patch(ws, diff_base, patch_path)
+        if patch_error:
+            raise RuntimeError(f"could not write dropped.patch: {patch_error}")
+        if not base and head:
+            notes.append(
+                "bolt_base was missing; dropped.patch represents the diff against the "
+                "current HEAD, not the original build-pass boundary"
+            )
+            warn(
+                "drop: bolt_base is missing; dropped.patch represents the diff against "
+                "the current HEAD, not the original build-pass boundary"
+            )
+    else:
+        patch_path.write_bytes(b"")
+        if not facts["in_git"]:
+            notes.append("git was unavailable, so dropped.patch is empty")
+            warn("drop: git is unavailable; dropped.patch is empty and untracked product files cannot be scanned")
+        else:
+            notes.append("neither bolt_base nor a HEAD commit was available, so dropped.patch is empty")
+            warn("drop: neither bolt_base nor a HEAD commit is available; dropped.patch is empty")
+
+    untracked = _git_untracked_non_prumo_paths(ws) if facts["in_git"] else None
+    copies = []
+    if untracked:
+        copies, copy_errors = _copy_drop_untracked_files(ws, untracked, staging)
+        if copy_errors:
+            shown = "; ".join(copy_errors[:4])
+            if len(copy_errors) > 4:
+                shown += f"; and {len(copy_errors) - 4} more"
+            raise RuntimeError(f"could not archive untracked product file(s): {shown}")
+    if untracked is None:
+        notes.append("git could not scan untracked product files")
+        warn("drop: git could not scan untracked product files; the manifest records the scan as unavailable")
+
+    changed_scan = "ok" if isinstance(facts["changed"], list) else "unavailable"
+    untracked_scan = "ok" if isinstance(untracked, list) else "unavailable"
+    manifest = {
+        "format_version": 1,
+        "created_at": now_iso(),
+        "event": "drop-next" if args.next else "drop",
+        "loop": state["loop"],
+        "bolt": state["bolt"],
+        "planned_bolts": planned,
+        "reason": reason,
+        "approved_by": approver,
+        "bolt_base": base,
+        "diff_base": diff_base,
+        "diff_base_source": diff_base_source,
+        "patch_file": "dropped.patch",
+        "patch_bytes": patch_path.stat().st_size,
+        "patch_sha256": _sha256_file(patch_path),
+        "changed_path_scan": changed_scan,
+        "changed_paths_since_bolt_base": facts["changed"] if isinstance(facts["changed"], list) else [],
+        "allowed_bolt_files": facts["allowed"],
+        "out_of_scope_paths": facts["out_of_scope"],
+        "untracked_scan": untracked_scan,
+        "untracked_paths": untracked if isinstance(untracked, list) else [],
+        "untracked_files": copies,
+        "revert": {
+            "requested": bool(args.revert),
+            "forced": bool(args.force and args.revert),
+            "ambiguity_overrides": ambiguities,
+        },
+        "notes": notes,
+    }
+    manifest_path = staging / "dropped_manifest.json"
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    return {
+        "patch_path": patch_path,
+        "manifest_path": manifest_path,
+        "files_root": staging / "dropped_files",
+        "untracked": untracked if isinstance(untracked, list) else [],
+        "untracked_scan": untracked_scan,
+        "diff_base": diff_base,
+        "diff_base_source": diff_base_source,
+    }
+
+
+def _git_apply_reverse(ws, patch_path, check=False):
+    """Reverse-apply a drop patch. Returns '' on success or an error string."""
+    cmd = ["git", "apply", "--reverse"]
+    if check:
+        cmd.append("--check")
+    cmd.append(str(patch_path))
+    try:
+        r = subprocess.run(cmd, cwd=ws.repo_root, capture_output=True, text=True)
+    except OSError as exc:
+        return str(exc)
+    if r.returncode != 0:
+        return r.stderr.strip() or f"git apply exited {r.returncode}"
+    return ""
+
+
+def _preflight_drop_untracked_deletions(ws, untracked):
+    """Catch undeletable or type-changed untracked paths before archiving."""
+    errors = []
+    for rel in untracked:
+        if not _safe_repo_relative_path(rel):
+            errors.append(f"{rel}: unsafe repository-relative path")
+            continue
+        path = ws.repo_root / rel
+        if not path.exists() and not path.is_symlink():
+            continue  # already gone: deletion is a no-op
+        if not (path.is_symlink() or path.is_file()):
+            errors.append(f"{rel}: expected a file or symlink, not a directory/other object")
+            continue
+        parent = path.parent
+        if not os.access(parent, os.W_OK | os.X_OK):
+            errors.append(f"{rel}: parent directory is not writable")
+    return errors
+
+
+def _delete_drop_untracked_files(ws, untracked):
+    """Delete only the exact untracked product paths captured in the archive."""
+    errors = []
+    for rel in untracked:
+        if not _safe_repo_relative_path(rel):
+            errors.append(f"{rel}: unsafe repository-relative path")
+            continue
+        path = ws.repo_root / rel
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.exists():
+                errors.append(f"{rel}: expected a file or symlink, not a directory/other object")
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
+    return errors
+
+
+def _mark_drop_revert_completed(ws, hist):
+    """Enrich the already-complete archive after a successful destructive revert."""
+    updates = {"revert_used": True, "revert_completed_at": now_iso()}
+    for name in ("state.json", "dropped_manifest.json"):
+        path = hist / name
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if name == "dropped_manifest.json":
+                data.setdefault("revert", {})["used"] = True
+                data["revert"]["completed_at"] = updates["revert_completed_at"]
+            else:
+                data.update(updates)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+        except (OSError, json.JSONDecodeError) as exc:
+            warn(f"drop: could not record revert completion in {path.relative_to(ws.repo_root)} ({exc})")
+
+
+def cmd_drop(ws, args):
+    check_worker_guard()
+    state = load_state(ws)
+    require_fresh_poll(ws, state)
+    require_stage(state, {"CHECK"}, "drop")
+    cfg = load_config(ws)
+    approver = require_approver(ws, args, cfg)
+    reason = (args.reason or "").strip()
+    if not reason:
+        die("drop: --reason is required and must not be empty. "
+            "Say why this run is being discarded.", EXIT_FAIL)
+    loop = state["loop"]
+    bolt = state["bolt"]
+    ts = now_iso()
+
+    hist = ws.history_loop_dir(loop)
+    if hist.exists():
+        die(f"drop: {hist.relative_to(ws.repo_root)} already exists.", EXIT_FAIL)
+
+    planned = _require_planned_contract(ws, state, "drop")
+    facts = _drop_change_facts(ws, state)
+    ambiguities = []
+    if args.revert:
+        ambiguities = _validate_drop_revert(ws, cfg, facts, args.force)
+    elif args.force:
+        warn("drop: --force has no effect without --revert")
+
+    unseal_on_exit(ws, state)
+    if state.get("sealed_files"):
+        die(
+            "drop: some review files could not be restored from "
+            f"{_rel_to_root(ws, ws.sealed_dir)}; refusing to archive while they "
+            "are still sealed (see the warning above).",
+            EXIT_FAIL,
+        )
+
+    ws.tmp_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f"drop-loop-{loop:02d}-", dir=ws.tmp_dir))
+    try:
+        try:
+            prepared = _prepare_drop_representation(
+                ws, state, planned, reason, approver, args, facts, ambiguities, staging,
+            )
+        except RuntimeError as exc:
+            die(f"drop: {exc}", EXIT_FAIL)
+
+        if args.revert:
+            if prepared["untracked_scan"] != "ok":
+                die(
+                    "drop --revert: git could not scan untracked product files; "
+                    "ownership remains ambiguous even with --force. Omit --revert "
+                    "to archive without touching product files.",
+                    EXIT_FAIL,
+                )
+            if prepared["patch_path"].stat().st_size:
+                check_error = _git_apply_reverse(ws, prepared["patch_path"], check=True)
+                if check_error:
+                    die(
+                        "drop --revert: the archived product diff does not reverse-apply "
+                        f"cleanly ({check_error}); nothing was archived or reverted. "
+                        "Omit --revert to archive without touching product files.",
+                        EXIT_FAIL,
+                    )
+            delete_preflight = _preflight_drop_untracked_deletions(ws, prepared["untracked"])
+            if delete_preflight:
+                shown = "; ".join(delete_preflight[:4])
+                if len(delete_preflight) > 4:
+                    shown += f"; and {len(delete_preflight) - 4} more"
+                die(
+                    "drop --revert: an archived untracked product file could not be "
+                    f"deleted safely ({shown}); nothing was archived or reverted. "
+                    "Omit --revert to archive without touching product files.",
+                    EXIT_FAIL,
+                )
+
+        hist.mkdir(parents=True)
+        shutil.move(str(prepared["patch_path"]), str(hist / "dropped.patch"))
+        shutil.move(str(prepared["manifest_path"]), str(hist / "dropped_manifest.json"))
+        if prepared["files_root"].exists():
+            shutil.move(str(prepared["files_root"]), str(hist / "dropped_files"))
+
+        bp = ws.bolt_path(bolt)
+        if bp.exists():
+            with open(bp, "r", encoding="utf-8") as fh:
+                bolt_text = fh.read()
+            bolt_text = set_field(bolt_text, "6", "Decision", "`DROP`")
+            bolt_text = set_field(bolt_text, "6", "Human Steering Notes", reason)
+            bolt_text = set_field(bolt_text, "6", "Approved By", f"`{approver}`")
+            bolt_text = set_field(bolt_text, "6", "Recorded At", f"`{now_iso()}`")
+            with open(bp, "w", encoding="utf-8") as fh:
+                fh.write(bolt_text)
+
+        _archive_loop_contract_files(ws, hist, "drop")
+
+        archived_state = json.loads(json.dumps(state))
+        archived_state["status"] = "DROPPED"
+        archived_state["archived_at"] = ts
+        archived_state["archived_by"] = approver
+        archived_state["archive_event"] = "drop-next" if args.next else "drop"
+        archived_state["planned_bolts"] = planned
+        archived_state["drop_reason"] = reason
+        archived_state["revert_requested"] = bool(args.revert)
+        archived_state["revert_forced"] = bool(args.force and args.revert)
+        archived_state["revert_used"] = False
+        archived_state["revert_boundary"] = prepared["diff_base"]
+        archived_state["revert_boundary_source"] = prepared["diff_base_source"]
+        with open(hist / "state.json", "w", encoding="utf-8") as fh:
+            json.dump(archived_state, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+
+        _archive_core_copies(ws, hist, "drop")
+
+        # The recoverable archive is complete at this point. Only now may the
+        # explicitly requested destructive revert touch product files.
+        if args.revert:
+            patch_archive = hist / "dropped.patch"
+            if patch_archive.stat().st_size:
+                apply_error = _git_apply_reverse(ws, patch_archive)
+                if apply_error:
+                    die(
+                        "drop: archive completed, but revert failed while reverse-applying "
+                        f"the product diff ({apply_error}). Live state remains CHECK; "
+                        f"inspect {hist.relative_to(ws.repo_root)} before retrying or repairing.",
+                        EXIT_FAIL,
+                    )
+            delete_errors = _delete_drop_untracked_files(ws, prepared["untracked"])
+            if delete_errors:
+                shown = "; ".join(delete_errors[:4])
+                if len(delete_errors) > 4:
+                    shown += f"; and {len(delete_errors) - 4} more"
+                die(
+                    "drop: archive completed, but revert could not delete every archived "
+                    f"untracked product file ({shown}). Live state remains CHECK; inspect "
+                    f"{hist.relative_to(ws.repo_root)} before retrying or repairing.",
+                    EXIT_FAIL,
+                )
+            _mark_drop_revert_completed(ws, hist)
+
+        if args.next:
+            state["loop"] = loop + 1
+            state["stage"] = "SEED"
+            state["bolt"] = 1
+            state["retries"] = 0
+            state["awaiting_human"] = True
+            state["circuit_broken"] = False
+            _clear_archived_loop_state(state)
+            save_state(ws, state)
+            seed_artifacts(ws, state["loop"])
+            audit(ws, "TRANSITION", event="drop-next", to="SEED", loop=loop,
+                  next_loop=state["loop"], bolt=bolt, planned_bolts=planned,
+                  reason=reason, approved_by=approver, revert=bool(args.revert),
+                  revert_forced=bool(args.force and args.revert))
+            msg = _trans_str("CHECK", "SEED", f"run {state['loop']:02d}; run {loop:02d} dropped")
+            print(msg)
+            emit_chained(ws, state, cfg, msg)
+        else:
+            state["stage"] = "DONE"
+            state["retries"] = 0
+            state["awaiting_human"] = False
+            state["circuit_broken"] = False
+            _clear_archived_loop_state(state)
+            save_state(ws, state)
+            audit(ws, "TRANSITION", event="drop", to="DONE", loop=loop,
+                  bolt=bolt, planned_bolts=planned, reason=reason,
+                  approved_by=approver, revert=bool(args.revert),
+                  revert_forced=bool(args.force and args.revert))
+            msg = _trans_str("CHECK", "DONE", "run dropped")
+            print(msg)
+            emit_chained(ws, state, cfg, msg)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def cmd_close_loop(ws, args):
@@ -4684,21 +5248,7 @@ def cmd_close_loop(ws, args):
     # Move the contract artifact set, bolt records, evidence logs, and the
     # machine's decision artifacts to history/loop_XX/. Unknown files are not
     # silently absorbed into the permanent record.
-    if ws.artifacts_dir.exists():
-        for name in list(ARTIFACT_FILES) + ["last_error.txt", "human_feedback.md"]:
-            src = ws.artifact(name)
-            if src.exists():
-                shutil.move(str(src), str(hist / name))
-        for dirname in ("bolts", "evidence"):
-            src = ws.artifacts_dir / dirname
-            if src.exists():
-                shutil.move(str(src), str(hist / dirname))
-        if ws.artifacts_dir.exists():
-            for item in ws.artifacts_dir.iterdir():
-                warn(
-                    "close-loop: leaving non-contract artifact "
-                    f"{item.relative_to(ws.repo_root)} out of the archive"
-                )
+    _archive_loop_contract_files(ws, hist, "close-loop")
 
     # 4. Save state.json snapshot into archive, marked so a closed loop can
     # never be mistaken for a dropped one.
@@ -4717,12 +5267,7 @@ def cmd_close_loop(ws, args):
     # 4b. Archive the core that governed this loop (copy, never move: the
     # project keeps its core across loops). A workspace with no core closes
     # exactly as before.
-    for src in (ws.core_md_path, ws.core_json_path):
-        try:
-            if src.exists():
-                shutil.copy2(str(src), str(hist / src.name))
-        except OSError as exc:
-            sys.stderr.write(f"warning: close-loop: could not archive {src.name} ({exc})\n")
+    _archive_core_copies(ws, hist, "close-loop")
 
     if args.next:
         state["loop"] = loop + 1
@@ -4731,7 +5276,7 @@ def cmd_close_loop(ws, args):
         state["retries"] = 0
         state["awaiting_human"] = True
         state["circuit_broken"] = False
-        _clear_closed_loop_state(state)
+        _clear_archived_loop_state(state)
         save_state(ws, state)
         seed_artifacts(ws, state["loop"])
         audit(ws, "TRANSITION", event="close-loop-next", to="SEED", loop=loop,
@@ -4744,7 +5289,7 @@ def cmd_close_loop(ws, args):
         state["retries"] = 0
         state["awaiting_human"] = False
         state["circuit_broken"] = False
-        _clear_closed_loop_state(state)
+        _clear_archived_loop_state(state)
         save_state(ws, state)
         audit(ws, "TRANSITION", event="close-loop", to="DONE", loop=loop,
               bolt=bolt, planned_bolts=planned, approved_by=approver)
@@ -4828,6 +5373,8 @@ _AUDIT_ROW_EVENTS = {
     "rework": "Sent back for rework",
     "close-loop": "Run closed",
     "close-loop-next": "Run closed — next run started",
+    "drop": "Run dropped",
+    "drop-next": "Run dropped — next run started",
     "advance": "Worker output accepted",
     "reset-breaker": "Circuit breaker reset",
     "fail": "Attempt failed",
@@ -5231,6 +5778,14 @@ def build_parser():
     s.add_argument("--next", action="store_true")
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
+    s = chain_json(sub.add_parser("drop", help="Archive the run as dropped and reseed or finish."))
+    s.add_argument("--next", action="store_true")
+    s.add_argument("--reason", default="", help="Why this run is being discarded.")
+    s.add_argument("--revert", action="store_true",
+                   help="After archiving, reverse product changes from the available bolt boundary.")
+    s.add_argument("--force", action="store_true",
+                   help="With --revert, explicitly override ambiguous ownership.")
+    s.add_argument("--approved-by", default=None, dest="approved_by")
     sub.add_parser("doctor", help="Run health checks on the workspace.")
     s = sub.add_parser("dashboard", help="Serve a live HTML page tracking this loop (read-only).")
     s.add_argument("--port", type=int, default=8765, help="Port to listen on (default 8765).")
@@ -5263,6 +5818,7 @@ COMMANDS = {
     "steer": cmd_steer,
     "reset-breaker": cmd_reset_breaker,
     "close-loop": cmd_close_loop,
+    "drop": cmd_drop,
     "core": cmd_core,
 }
 

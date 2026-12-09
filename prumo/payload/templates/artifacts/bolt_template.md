@@ -62,9 +62,9 @@
 ---
 
 ## 6. Human Bolt Check-In (Populated After `GATE` + `REVIEW`)
-<!-- Updated when you run `next-bolt`, `steer`, or `close-loop`. -->
+<!-- Updated when you run `next-bolt`, `steer`, `close-loop`, or `drop`. -->
 
-- **Decision:** `PENDING` <!-- PENDING | NEXT_BOLT | STEER | CLOSE_LOOP -->
+- **Decision:** `PENDING` <!-- PENDING | NEXT_BOLT | STEER | CLOSE_LOOP | DROP -->
 - **Human Steering Notes:** 
 - **Approved By:** `PENDING`
 - **Recorded At:** `PENDING`
