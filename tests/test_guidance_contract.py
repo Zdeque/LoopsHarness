@@ -104,6 +104,17 @@ class TestDirectivePayloadContract(unittest.TestCase):
             prumo_core._check_question_gate(blank["question"], purpose_required=True), [],
         )
 
+    def test_every_payload_carries_the_dashboard_hint(self):
+        for stage in ("SEED", "SPEC", "SPEC_APPROVAL", "BUILD", "REVIEW", "CHECK", "DONE"):
+            with self.subTest(stage=stage):
+                payload = self.payload(stage)
+                self.assertIn("dashboard", payload)
+                self.assertTrue(payload["dashboard"].endswith("prumo.py dashboard"))
+        breaker = self.payload("CHECK", circuit_broken=True)
+        self.assertIn("dashboard", breaker)
+        gate = self.payload("GATE", cfg=self.configured_cfg())
+        self.assertIn("dashboard", gate)
+
     def test_circuit_breaker_still_carries_its_question(self):
         payload = self.payload("BUILD", circuit_broken=True)
         self.assertEqual(payload["directive"], "CIRCUIT_BREAKER")

@@ -403,6 +403,32 @@ class TestTemplateCoherence(unittest.TestCase):
             flat = re.sub(r"\s+", " ", text)
             self.assertRegex(flat, r"seed`? exits? 1")
 
+    def test_guidance_teaches_presentation_rules(self):
+        agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
+        skill = (TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md").read_text(encoding="utf-8")
+        for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
+            flat = re.sub(r"\s+", " ", text)
+            self.assertIn("Talking to the human", flat,
+                          f"{name} has no presentation-rules section")
+            for rule in ("One decision per message", "Lead with orientation",
+                         "Quote the machine", "No internals unless they decide",
+                         "Gloss terms on first use"):
+                self.assertIn(rule, flat, f"{name} misses presentation rule: {rule}")
+
+    def test_guidance_teaches_the_dashboard_offer(self):
+        agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
+        skill = (TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md").read_text(encoding="utf-8")
+        for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
+            flat = re.sub(r"\s+", " ", text.lower())
+            self.assertIn("glossary", flat,
+                          f"{name} never mentions the dashboard glossary")
+            self.assertIn("offer to start it", flat,
+                          f"{name} does not instruct the warn-and-offer")
+            self.assertIn("never start it unasked", flat,
+                          f"{name} does not forbid auto-starting the dashboard")
+            self.assertIn("first `wait_human` checkpoint", flat,
+                          f"{name} does not say when to offer the dashboard")
+
     def test_agents_template_documents_the_core_ring(self):
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
         flat = re.sub(r"\s+", " ", agents)

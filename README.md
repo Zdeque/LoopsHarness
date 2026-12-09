@@ -203,7 +203,7 @@ python .prumo/prumo.py gates           # suggested lint/test/build commands for 
 
 At a worker stage, `next` says which role you are playing, which file to write, and that you run `advance` when done. `status` shows where you are on the path.
 
-Want to see the loop instead of reading it? `python .prumo/prumo.py dashboard` serves a live page at localhost — the stage path with where you are, the pending question with its why, and every decision you have made so far. Read-only; stop it with Ctrl-C.
+Want to see the loop instead of reading it? `python .prumo/prumo.py dashboard` serves a live page at localhost — the stage path with where you are, the pending question with its why, every decision you have made so far, and a glossary of the machine's words at the bottom. Read-only; stop it with Ctrl-C.
 
 Re-running the installer is safe. It updates the tooling and keeps your core, artifacts and history.
 

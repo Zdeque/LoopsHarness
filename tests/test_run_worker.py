@@ -112,7 +112,7 @@ class TestDefaultIsInert(RunWorkerCase):
             # is nothing to offer — see build_next_json). `context` is the
             # read-only bearings block carried by every directive.
             expected = {"directive", "stage", "loop", "bolt", "message", "approver_hint",
-                        "context", "role", "subagent_profile", "prompt"}
+                        "context", "dashboard", "role", "subagent_profile", "prompt"}
             if stage == "BUILD":
                 expected |= {"artifacts", "options"}
             self.assertEqual(set(payload), expected, stage)

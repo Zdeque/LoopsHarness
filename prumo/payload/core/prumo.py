@@ -3031,7 +3031,8 @@ def build_next_json(ws, state, cfg, text_msg):
     stage = state["stage"]
     out = {"directive": "", "stage": stage, "loop": state["loop"],
            "bolt": state["bolt"], "message": text_msg,
-           "context": _payload_context(ws, state, cfg)}
+           "context": _payload_context(ws, state, cfg),
+           "dashboard": f"{py_launcher()} .prumo/prumo.py dashboard"}
     approvers = cfg.get("approvers", [])
     out["approver_hint"] = approvers[0] if len(approvers) == 1 else None
 
@@ -3152,6 +3153,9 @@ def _format_question_text(q):
         lines.append("  Still missing:")
         for entry in missing:
             lines.append(f"    - {entry}")
+    lines.append("")
+    lines.append(f"  watch it live: {py_launcher()} .prumo/prumo.py dashboard "
+                 "(read-only page, with a glossary)")
     return "\n".join(lines)
 
 
@@ -5303,7 +5307,111 @@ def cmd_close_loop(ws, args):
 # Dashboard — a live, read-only HTML page tracking the loop
 # --------------------------------------------------------------------------- #
 
-_DASHBOARD_REFRESH_SEC = 2
+# The page reloads itself so the user can watch the run without refreshing by
+# hand. While the machine is acting (worker stages, GATE) a short interval keeps
+# it feeling live; while the machine waits on a human (or is done) nothing
+# changes until the user acts elsewhere, so a slow self-correction suffices —
+# and every reload is one the user is less likely to notice.
+_DASHBOARD_REFRESH_ACTING_SEC = 5
+_DASHBOARD_REFRESH_WAITING_SEC = 15
+
+# Inline scroll restoration: a meta-refresh reload is a navigation and would
+# otherwise snap the reader back to the top, which makes the glossary useless.
+# Progressive enhancement only — the page is complete without it.
+_DASHBOARD_SCROLL_JS = (
+    "<script>\n"
+    'addEventListener("load",function(){'
+    'scrollTo(0,+sessionStorage.getItem("prumo-dash-y")||0)});\n'
+    'addEventListener("scroll",function(){'
+    'sessionStorage.setItem("prumo-dash-y",scrollY)},{passive:true});\n'
+    "</script>\n"
+)
+
+_DASHBOARD_GLOSSARY = (
+    ("The shape of a run", (
+        ("run", "one full journey through the eight stages, from seed to close. When it "
+                "ends it is archived, and the next run reseeds. The machine's tokens call "
+                "it a loop."),
+        ("stage", "where the run is right now. Stages never skip and never reorder: Seed, "
+                  "Spec, Spec approval, Build, Gate, Review, Check, Done."),
+        ("build pass", "one unit of contracted work inside a run — what the builder builds, "
+                       "the gate checks, and the reviewer reviews. A run is one or more "
+                       "planned build passes. Tokens and file names call it a bolt."),
+        ("attempt", "which try the current build pass is on, within the retry budget. A "
+                    "failed gate or a blocked review consumes one; exhausting the budget "
+                    "trips the circuit breaker."),
+    )),
+    ("Who acts", (
+        ("human checkpoint ◎", "a stage where the machine stops and waits: Seed, Spec "
+                               "approval, and Check. Nothing proceeds without a recorded "
+                               "human decision."),
+        ("worker stage ▸", "a stage where one isolated worker sub-session does the work: the "
+                           "specifier drafts the spec, the builder builds it, the reviewer "
+                           "reviews it. Workers write only their own artifact and can never "
+                           "drive the machine."),
+        ("gate ⚙", "the deterministic check with no judgment in it: the frozen spec must be "
+                   "untouched, the diff must stay inside the pass's file scope, and the "
+                   "configured lint, test, and build commands must pass."),
+        ("Done", "terminal: the run is archived under .prumo/history/ and the machine stops."),
+    )),
+    ("Protections working underneath", (
+        ("spec freeze", "at approval the spec is hashed (SHA-256) and the hash is verified "
+                        "before every gate. Editing the frozen spec fails the run with "
+                        "exit 2 — changing it lawfully takes amend-spec."),
+        ("spec hash", "the first characters of that hash, shown so you can see which "
+                      "contract this run is bound to."),
+        ("sealed evidence", "during Review the evidence log and the bolt report are "
+                            "physically moved into .prumo/.sealed/, so the reviewer cannot "
+                            "read how the build went or what the builder claimed. They "
+                            "return unaltered once the review is in."),
+        ("blind review", "the reviewer sees exactly three things: the frozen spec, the git "
+                         "diff since the pass began, and the untracked files. Not the "
+                         "evidence, not the build logs, not the builder's claims."),
+        ("circuit breaker", "the retry budget is exhausted. The machine refuses to continue "
+                            "until a human steers or resets it — it will not quietly retry "
+                            "forever."),
+        ("audit log", "every decision and transition, hash-chained so later edits show. "
+                      "doctor verifies the chain; the decision log above is its friendly "
+                      "rendering."),
+        ("approver", "the human name stamped on every approval. The machine rejects "
+                     "AI-looking names — decisions need a person behind them."),
+    )),
+    ("The documents of a run", (
+        ("seed", "the run's input document, written in the seed interview: what this run "
+                 "cuts toward the core, who it is for, the references with their why, the "
+                 "constraints, and the observable outcome that decides whether shipping it "
+                 "was worth it."),
+        ("spec", "the build contract the specifier writes from the seed: objective "
+                 "acceptance criteria, the file scope of every planned build pass, and the "
+                 "gate commands. Frozen at approval — editing it afterwards fails the gate."),
+        ("evidence", "the builder's proof log: what was built, which commands ran, and what "
+                     "they output. One of the two files sealed away during review."),
+        ("bolt report", "the builder's own account of the build pass — what it claims to "
+                        "have done. The other file sealed away during review, so the "
+                        "reviewer audits the work, not the claims."),
+        ("review", "the blind reviewer's verdict on one build pass: APPROVED, or BLOCKED "
+                   "with the findings the next attempt must fix."),
+    )),
+    ("The words of decisions", (
+        ("next-bolt", "accept this build pass and start the next planned one."),
+        ("steer", "send the pass back to the builder with your feedback instead of "
+                  "accepting it."),
+        ("amend-spec", "change the frozen contract mid-run, with a recorded reason — the "
+                       "lawful way to widen or narrow the work."),
+        ("close-loop", "accept the finished run and archive it; --next reseeds the "
+                       "following run."),
+        ("drop", "discard the run. Everything is archived first — artifacts, a patch of "
+                 "the work, a manifest — and product files stay untouched unless --revert "
+                 "is explicitly added."),
+    )),
+    ("The core", (
+        ("project core", "the project's innermost ring: what it is about, what it solves, "
+                         "what survives every cut, and its inspirations with the why. Owned "
+                         "by the human, never by workers."),
+        ("North Star", "the core plus this run's goal, injected into every worker prompt, "
+                       "so no worker ever builds without knowing what the work serves."),
+    )),
+)
 
 _DASHBOARD_CSS = """
 :root { color-scheme: light; }
@@ -5362,6 +5470,12 @@ table.log td.meta { color: #6b675f; font-size: .8rem; width: 40%; }
 .err { background: #f6e7e4; border: 1px solid #d8b3ac; color: #7c2d21;
        border-radius: .5rem; padding: 1rem; }
 footer { margin-top: 3rem; color: #9a958c; font-size: .75rem; }
+h3.ggrp { font-size: .72rem; text-transform: uppercase; letter-spacing: .1em;
+          color: #9a958c; margin: 1.1rem 0 .3rem; }
+dl.gloss { margin: 0; }
+dl.gloss dt { font-weight: 700; font-size: .85rem; margin-top: .55rem; }
+dl.gloss dd { margin: .05rem 0 .2rem; padding-left: 1rem; color: #4a4740;
+              font-size: .85rem; }
 """
 
 # Friendly renderings of audit TRANSITION events for the decision log.
@@ -5519,12 +5633,17 @@ def _render_dashboard(ws):
     cfg = _load_config_raw(ws)
     generated = now_iso()[:19].replace("T", " ") + " UTC"
 
+    acting = bool(state) and state.get("stage") in (set(WORKER_STAGES) | {"GATE"}) \
+        and not state.get("circuit_broken")
+    refresh = _DASHBOARD_REFRESH_ACTING_SEC if acting else _DASHBOARD_REFRESH_WAITING_SEC
+
     head = (
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
-        f"<meta http-equiv=\"refresh\" content=\"{_DASHBOARD_REFRESH_SEC}\">\n"
+        f"<meta http-equiv=\"refresh\" content=\"{refresh}\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
         f"<title>Prumo — {esc(str(cfg.get('project_name') or 'project'))}</title>\n"
-        f"<style>{_DASHBOARD_CSS}</style>\n</head>\n<body>\n"
+        f"<style>{_DASHBOARD_CSS}</style>\n"
+        f"{_DASHBOARD_SCROLL_JS}</head>\n<body>\n"
     )
 
     if state is None:
@@ -5663,9 +5782,20 @@ def _render_dashboard(ws):
         body += ["<h2>How you got here</h2>",
                  '<p class="sub">no decisions recorded yet (audit.log empty)</p>']
 
+    # glossary ------------------------------------------------------------
+    gloss_html = []
+    for group, entries in _DASHBOARD_GLOSSARY:
+        items = "".join(
+            f"<dt>{esc(term)}</dt><dd>{esc(defn)}</dd>" for term, defn in entries
+        )
+        gloss_html.append(
+            f'<h3 class="ggrp">{esc(group)}</h3><dl class="gloss">{items}</dl>'
+        )
+    body += ["<h2>Words the machine uses — a glossary</h2>"] + gloss_html
+
     body += [
         f"<footer>generated {esc(generated)} · read-only · auto-refresh every "
-        f"{_DASHBOARD_REFRESH_SEC}s · python .prumo/prumo.py dashboard</footer>",
+        f"{refresh}s · python .prumo/prumo.py dashboard</footer>",
         "</body>\n</html>\n",
     ]
     return head + "\n".join(body)

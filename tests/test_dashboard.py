@@ -14,7 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from tests.test_prumo_flow import PrumoTestCase
+from tests.test_prumo_flow import PrumoTestCase, load_state, write_state
 
 
 class DashboardCase(PrumoTestCase):
@@ -64,6 +64,20 @@ class TestRender(DashboardCase):
         page = self.render()
         self.assertIn("This run is cutting toward", page)
         self.assertIn("Build a demo app.", page)
+
+    def test_page_includes_the_glossary(self):
+        self.drive_to_check()
+        page = self.render()
+        self.assertIn("Words the machine uses", page)
+        for probe in ("build pass", "blind review", "sealed evidence",
+                      "spec freeze", "North Star", "circuit breaker",
+                      "human checkpoint", "next-bolt", "close-loop"):
+            self.assertIn(probe, page)
+        # grouped, and placed after the decision log, before the footer
+        self.assertIn("The shape of a run", page)
+        self.assertIn("Protections working underneath", page)
+        self.assertLess(page.index("How you got here"), page.index("Words the machine uses"))
+        self.assertLess(page.index("Words the machine uses"), page.index("<footer>"))
 
     def test_page_shows_the_decision_log_newest_first(self):
         self.drive_to_check()
@@ -130,7 +144,52 @@ class TestRender(DashboardCase):
 
     def test_the_page_auto_refreshes(self):
         page = self.render()
-        self.assertIn('<meta http-equiv="refresh" content="2">', page)
+        self.assertIn('<meta http-equiv="refresh"', page)
+
+    def test_refresh_is_slow_while_the_machine_waits_on_the_human(self):
+        # checkpoints are static until the user acts elsewhere: a slow
+        # self-correction suffices and reloads stay rare and unnoticeable
+        self.drive_to_check()
+        page = self.render()
+        self.assertIn(
+            f'<meta http-equiv="refresh" content="{self._waiting_sec()}">', page)
+
+    def test_refresh_is_fast_while_the_machine_is_acting(self):
+        state = load_state(self.target)
+        state["stage"] = "BUILD"
+        write_state(self.target, state)
+        page = self.render()
+        self.assertIn(
+            f'<meta http-equiv="refresh" content="{self._acting_sec()}">', page)
+
+    def test_a_tripped_breaker_slows_the_refresh_even_in_a_worker_stage(self):
+        state = load_state(self.target)
+        state["stage"] = "BUILD"
+        state["circuit_broken"] = True
+        write_state(self.target, state)
+        page = self.render()
+        self.assertIn(
+            f'<meta http-equiv="refresh" content="{self._waiting_sec()}">', page)
+
+    def test_refresh_intervals_are_slower_than_the_old_two_seconds(self):
+        # stage granularity is minutes, not seconds — and every reload is one
+        # the reader of the glossary notices
+        self.assertGreaterEqual(self._acting_sec(), 5)
+        self.assertGreaterEqual(self._waiting_sec(), 10)
+        self.assertLess(self._acting_sec(), self._waiting_sec())
+
+    def test_the_page_preserves_scroll_position_across_reloads(self):
+        # without this the meta-refresh snaps the reader back to the top,
+        # which makes the glossary useless
+        page = self.render()
+        self.assertIn("sessionStorage", page)
+        self.assertIn("scrollY", page)
+
+    def _acting_sec(self):
+        return self.load_core()._DASHBOARD_REFRESH_ACTING_SEC
+
+    def _waiting_sec(self):
+        return self.load_core()._DASHBOARD_REFRESH_WAITING_SEC
 
 
 class TestServer(DashboardCase):

@@ -619,6 +619,52 @@ class TestMachineVocabulary(unittest.TestCase):
         self.assertFalse(set(prumo_core.STAGE_ORDER) & prumo_core.REMOVED_STAGES)
 
 
+class TestDashboardDiscoverability(unittest.TestCase):
+    """The dashboard is the user's window: the machine must point at it."""
+
+    def test_question_text_ends_with_the_dashboard_hint(self):
+        q = {"text": "Pick one.", "purpose": "because", "options": [
+            {"label": "Yes", "recommended": True, "description": "d", "command": "seed"},
+        ]}
+        text = prumo_core._format_question_text(q)
+        self.assertIn("watch it live:", text)
+        self.assertIn("prumo.py dashboard", text)
+        self.assertIn("glossary", text)
+        # the hint trails the question; it never precedes the decision itself
+        self.assertLess(text.index("Pick one."), text.index("watch it live:"))
+
+    def test_glossary_covers_the_machine_vocabulary(self):
+        terms = set()
+        groups = []
+        for group, entries in prumo_core._DASHBOARD_GLOSSARY:
+            groups.append(group)
+            for term, definition in entries:
+                terms.add(term)
+                self.assertGreater(len(definition), 40,
+                                   f"glossary entry '{term}' is too thin to teach")
+        for needed in (
+            "run", "stage", "build pass", "attempt",
+            "human checkpoint ◎", "worker stage ▸", "gate ⚙", "Done",
+            "spec freeze", "spec hash", "sealed evidence", "blind review",
+            "circuit breaker", "audit log", "approver",
+            "next-bolt", "steer", "amend-spec", "close-loop", "drop",
+            "seed", "spec", "evidence", "bolt report", "review",
+            "project core", "North Star",
+        ):
+            self.assertIn(needed, terms, f"glossary must define '{needed}'")
+        self.assertTrue(any("decision" in g.lower() for g in groups))
+
+    def test_glossary_bridges_tokens_and_friendly_names(self):
+        text = " ".join(
+            definition
+            for _group, entries in prumo_core._DASHBOARD_GLOSSARY
+            for _term, definition in entries
+        )
+        # the machine's tokens must be mapped to the friendly page words
+        self.assertIn("loop", text)
+        self.assertIn("bolt", text)
+
+
 class TestV2ContractParsing(unittest.TestCase):
     """Small pure checks on the v2 frozen-contract helpers."""
 

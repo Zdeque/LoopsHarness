@@ -129,6 +129,29 @@ MUTATIONS = [
         ["tests.test_prumo_flow.TestLoopsFlow.test_plugin_timeout_preserves_byte_output_in_log"],
     ),
     (
+        "payload drops the dashboard hint",
+        CORE,
+        '           "context": _payload_context(ws, state, cfg),\n'
+        '           "dashboard": f"{py_launcher()} .prumo/prumo.py dashboard"}',
+        '           "context": _payload_context(ws, state, cfg)}',
+        ["tests.test_guidance_contract.TestDirectivePayloadContract.test_every_payload_carries_the_dashboard_hint"],
+    ),
+    (
+        "dashboard never renders the glossary",
+        CORE,
+        "    for group, entries in _DASHBOARD_GLOSSARY:\n",
+        "    for group, entries in ():\n",
+        ["tests.test_dashboard.TestRender.test_page_includes_the_glossary"],
+    ),
+    (
+        "question text loses the dashboard hint",
+        CORE,
+        '    lines.append(f"  watch it live: {py_launcher()} .prumo/prumo.py dashboard "\n'
+        '                 "(read-only page, with a glossary)")\n',
+        '',
+        ["tests.test_unit.TestDashboardDiscoverability.test_question_text_ends_with_the_dashboard_hint"],
+    ),
+    (
         "run-worker does not clear a stale last_error on success",
         CORE,
         "    le = ws.artifact(\"last_error.txt\")\n    if le.exists():\n        try:\n            le.unlink()\n        except OSError:\n            pass\n",

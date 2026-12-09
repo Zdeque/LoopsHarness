@@ -294,6 +294,9 @@ def main(argv=None):
     run_init(target)
 
     print(f"Prumo installed into {target}")
+    print("Start the loop:   python .prumo/prumo.py next")
+    print("Watch it live:    python .prumo/prumo.py dashboard  "
+          "(read-only page, with a glossary of the machine's words)")
 
 
 if __name__ == "__main__":

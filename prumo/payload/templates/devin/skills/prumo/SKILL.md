@@ -120,6 +120,44 @@ human must steer or reset the breaker; do not improvise a fix yourself.
 
 Report that the loop is archived and stop.
 
+## Talking to the human
+
+The user only sees what you show them. How you present the machine decides
+whether they can steer it:
+
+1. **One decision per message.** Never bundle a checkpoint question with other
+   asks (configuration, hygiene, side quests). Get the pending decision first;
+   raise the next item after, clearly marked as separate.
+2. **Lead with orientation.** Before any machine output, one plain sentence:
+   what just happened and where the run is now.
+3. **Quote the machine, mark yourself.** Checkpoint text verbatim and visibly
+   delimited; your commentary stays outside it, never blended in.
+4. **No internals unless they decide.** Exit codes, hashes, audit mechanics,
+   and file listings stay out of the conversation unless they matter to the
+   decision at hand or the user asks.
+5. **Gloss terms on first use.** The first time a machine term appears in a
+   session (run, build pass, spec freeze, sealed evidence), gloss it in a few
+   plain words — or point to the glossary at the bottom of the dashboard.
+
+## The dashboard
+
+The dashboard is the user's window into the machine: a live read-only page
+with the run's position, the pending question, the decision log, and a
+glossary of the machine's words. Users do not know it exists unless you tell
+them — tell them.
+
+At the first `WAIT_HUMAN` checkpoint of a session, mention the dashboard and
+offer to start it in the background:
+
+```bash
+python .prumo/prumo.py dashboard
+```
+
+If they accept, start it as a background process and hand them the URL it
+prints (retry one port higher with `--port` if the port is taken). Never start
+it unasked — an unsolicited server is worse than no dashboard — and mention it
+once per session, not at every checkpoint.
+
 ## The seed interview (SEED stage)
 
 At `SEED`, never just point the user at a blank template. The interview is a
