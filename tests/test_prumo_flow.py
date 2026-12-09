@@ -20,6 +20,8 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from tests.workspace_cache import PRUMO_WORKSPACE, write_cheap_gate_config
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_PY = REPO_ROOT / "install.py"
 CORE_PY = REPO_ROOT / "prumo" / "payload" / "core" / "prumo.py"
@@ -79,29 +81,17 @@ def write_state_polled(target, state):
 
 
 class PrumoTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Build the expensive pristine workspace once per test process. Every
+        # test then receives a private copy, including .git and file modes.
+        PRUMO_WORKSPACE.source()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.target = Path(self.tmp.name) / "repo"
-        # Install
-        r = subprocess.run(
-            [sys.executable, str(INSTALL_PY), str(self.target), "--mkdir"],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            self.fail(f"install failed: {r.stderr}")
+        PRUMO_WORKSPACE.copy_to(self.target)
         self.prumo_py = self.target / ".prumo" / "prumo.py"
-        # Override config.json gates with cheap sys.executable -c commands
-        self._override_config()
-        # Set up a git repo with a base commit (B2 scope_check needs this).
-        subprocess.run(["git", "init", "-q"], cwd=self.target, capture_output=True)
-        subprocess.run(
-            ["git", "-c", "user.name=T", "-c", "user.email=t@e", "add", "-A"],
-            cwd=self.target, capture_output=True,
-        )
-        subprocess.run(
-            ["git", "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "base"],
-            cwd=self.target, capture_output=True,
-        )
         # Collect stderr across the whole test for set_field warning checks
         self._all_stderr = []
         # Incrementing counter so each fill call writes distinct content
@@ -112,19 +102,7 @@ class PrumoTestCase(unittest.TestCase):
         self.tmp.cleanup()
 
     def _override_config(self):
-        cfg_path = self.target / ".prumo" / "config.json"
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            cfg = json.load(fh)
-        py = shlex.quote(sys.executable)
-        cfg["gates"] = [
-            {"name": "Lint", "cmd": f"{py} -c \"print('lint ok')\""},
-            {"name": "Tests", "cmd": f"{py} -c \"print('tests ok')\""},
-            {"name": "Build", "cmd": f"{py} -c \"print('build ok')\""},
-        ]
-        cfg["plugins"] = []
-        with open(cfg_path, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+        write_cheap_gate_config(self.target)
 
     def run_cmd(self, *args, env_extra=None):
         env = dict(os.environ)

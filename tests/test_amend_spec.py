@@ -525,7 +525,7 @@ class TestAmendSpecGuard(unittest.TestCase):
         """Reuse the guard's own harness so the token flow is the real one."""
         from tests.test_devin_guard import GuardCase
 
-        class Probe(GuardCase):
+        class Probe(GuardCase, unittest.TestCase):
             def runTest(self):
                 pass
 

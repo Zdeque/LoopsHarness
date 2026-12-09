@@ -21,11 +21,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from tests.test_human_path import HumanPathTest
+from tests.test_human_path import HumanPathFixture
 
 
-class DashboardCase(HumanPathTest):
-    """HumanPathTest installs a real workspace; dashboard tests ride on it."""
+class DashboardCase(HumanPathFixture, unittest.TestCase):
+    """The human-path workspace fixture, with dashboard-specific helpers."""
 
     def load_core(self):
         spec = importlib.util.spec_from_file_location("prumo_dash", self.prumo_py)

@@ -13,7 +13,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GUARD = REPO_ROOT / "prumo" / "payload" / "core" / "hooks" / "devin_guard.py"
 
 
-class GuardCase(unittest.TestCase):
+class GuardCase:
+    """Synthetic guard-workspace fixture and assertions, mixed into TestCase classes."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self.tmp.name) / "repo"
@@ -62,6 +64,8 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+
+class TestDevinGuard(GuardCase, unittest.TestCase):
     # --- record + exec-guard approval flow ------------------------------------
 
     def test_human_command_blocked_without_ask(self):

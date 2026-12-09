@@ -25,29 +25,24 @@ import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-INSTALL_PY = REPO_ROOT / "install.py"
+from tests.workspace_cache import HUMAN_PATH_WORKSPACE
 
 
-class HumanPathTest(unittest.TestCase):
+class HumanPathFixture:
+    """A private copy of the cached human-path workspace, plus its helpers."""
+
+    @classmethod
+    def setUpClass(cls):
+        HUMAN_PATH_WORKSPACE.source()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.target = Path(self.tmp.name) / "repo"
-        self.target.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", "."], cwd=self.target, check=True)
-        subprocess.run(
-            [sys.executable, str(INSTALL_PY), str(self.target)],
-            capture_output=True, text=True, check=True,
-        )
+        HUMAN_PATH_WORKSPACE.copy_to(self.target)
         self.prumo_py = self.target / ".prumo" / "prumo.py"
         self.env = dict(os.environ)
         self.env.pop("PRUMO_MODE", None)
         self.env["PRUMO_APPROVER"] = "Ana Silva"
-        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True)
-        subprocess.run(
-            ["git", "-c", "user.email=a@b", "-c", "user.name=A", "commit", "-qm", "start"],
-            cwd=self.target, check=True,
-        )
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -127,6 +122,8 @@ class HumanPathTest(unittest.TestCase):
         ]
         p.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
+
+class TestHumanPath(HumanPathFixture, unittest.TestCase):
     # --- the walkthrough -------------------------------------------------
 
     def test_text_only_walkthrough(self):
