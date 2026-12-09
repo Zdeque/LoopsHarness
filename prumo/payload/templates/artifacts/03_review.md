@@ -53,5 +53,5 @@ STATUS: PENDING <!-- Reviewer MUST replace Line 1 with `STATUS: APPROVED` or `ST
 ## 5. State Machine Routing Outcome
 <!-- Executed automatically when the Orchestrator runs `python .prumo/prumo.py advance`. -->
 
-- **If `STATUS: APPROVED`:** Advances to `CHECK` (`WAIT_HUMAN`) so the human can keep, steer, amend, close, or drop.
+- **If `STATUS: APPROVED`:** Advances to `CHECK` (`WAIT_HUMAN`) so the human can choose the lawful next move: next bolt, steer, amend, close, or drop, depending on the frozen plan's position.
 - **If `STATUS: BLOCKED`:** Copies this report to `.prumo/artifacts/last_error.txt`, increments `retries`, and returns to `BUILD` (or trips `CIRCUIT_BREAKER` if `retries > max_retries`).

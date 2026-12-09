@@ -26,6 +26,18 @@ You drive the deterministic state machine in `.prumo/prumo.py`. Three laws:
    propose edits, they confirm). Everything else is untouchable: no state.json,
    no audit.log, no worker artifacts, no history, no exceptions.
 
+## The machine
+
+One run is eight stages:
+
+```text
+◎ SEED → ▸ SPEC → ◎ SPEC_APPROVAL → ▸ BUILD → ⚙ GATE → ▸ REVIEW → ◎ CHECK → ◎ DONE
+```
+
+Worker stages are `SPEC`, `BUILD`, and `REVIEW`. Human checkpoints are `SEED`,
+`SPEC_APPROVAL`, and `CHECK`. `GATE` is deterministic local execution; `DONE`
+is terminal.
+
 ## The loop
 
 Repeat until the machine stops you:
@@ -43,7 +55,7 @@ this fixed minimal format:
 
 - Lead with the context line `context.context_line` verbatim — it already
   carries run, stage, build pass and attempt in human-readable form, e.g.
-  "run 02 · Choose scope (stage 3/16) · build pass 01 · attempt 1 of 3".
+  "run 02 · Check (stage 7/8) · build pass 01 · attempt 1 of 3".
 - Question text: `question.text`. Say `question.purpose` as its why.
 - Options: use `question.options` in order (the recommended option is already
   first — say "(recommended)" in its label). Use each option's `description`;
@@ -60,9 +72,9 @@ Then translate the user's answer into the matching option's `command`:
 - Replace `{approver}` with `approver_hint` from the JSON if set, otherwise with
   the user's name — ask once per session if you don't know it. Never use your own
   name; the CLI rejects AI-looking approvers.
-- Replace `{feedback}` / `{tag}` / `{url}` placeholders with what the user actually
-  said. If the user picked an option whose command is `null` (e.g. "Not yet"),
-  do nothing and stop the loop — tell the user what to do and wait.
+- Replace `{feedback}` with what the user actually said. If the user picked an
+  option whose command is `null` (e.g. "Not yet"), do nothing and stop the loop —
+  tell the user what to do and wait.
 - `question.notes_flag` tells you which flag free-text notes belong to, if the
   user volunteered any.
 - If what the options claim contradicts what you can see, say so before
@@ -72,15 +84,16 @@ Then translate the user's answer into the matching option's `command`:
   `question.missing_core_fields` / `question.missing_fields` tell you exactly
   what is missing — see "The seed interview" below.
 
-If the user instead answers with new information or a correction, prefer `rework`
-with that feedback over silently proceeding.
+If the user instead answers with new information or a correction at spec
+approval, prefer `rework` with that feedback over silently proceeding.
 
 ### `DISPATCH_WORKER`
 
 Run one worker subagent in the **foreground** with the profile named by
-`subagent_profile` (e.g. `prumo-scanner`). Pass `prompt` **verbatim** as the
-subagent's task — do not add your own opinions, context, or history. Never run
-two workers at once; never use a background subagent.
+`subagent_profile` (`prumo-specifier`, `prumo-builder`, or `prumo-reviewer`).
+Pass `prompt` **verbatim** as the subagent's task — do not add your own
+opinions, context, or history. Never run two workers at once; never use a
+background subagent.
 
 When the worker finishes:
 
@@ -180,7 +193,7 @@ The core is valid now, so this is short.
    innermost ring? Is there a smaller cut that serves it sooner?" Surface
    contradictions between constraints and goals.
 4. Draft `00_seed.md` strictly from their answers. What the user didn't know
-   becomes a question for the scanner, never an invention of yours.
+   becomes a question for the specifier, never an invention of yours.
 5. Show them the result and iterate until they say it's right.
 6. Only then ask the approval question and run the `seed` command from the JSON.
    The approval is the decision; your drafting is just the typing. `seed`
@@ -190,6 +203,36 @@ The core is valid now, so this is short.
 If the user prefers to write either file themselves, step aside — both are theirs.
 The core template is `.prumo/templates/core.json`; the seed template is
 `.prumo/templates/artifacts/00_seed.md`.
+
+## CHECK, closing, and git hygiene
+
+`CHECK` is the human checkpoint after `GATE` passes and the blind reviewer
+approves. While planned bolts remain, the machine offers `next-bolt`,
+`steer`, `amend-spec`, and `drop --next`. After the final planned bolt, it
+offers `close-loop --next`, `close-loop`, `steer`, and `drop --next`. Do not
+invent extra options: the machine enforces the frozen planned-bolt boundary.
+If more work is needed, the lawful path is `amend-spec`, not an unplanned bolt.
+
+Prumo does not create product commits for you. When a build pass has passed
+review, tell the user whether product or artifact changes are still uncommitted
+and ask how to handle them before they choose `next-bolt`; committing the
+accepted pass keeps the next boundary clean. If the tree is still dirty,
+`next-bolt` warns that those files will be attributed to the next pass in scope
+and review evidence. Relay that warning plainly when it appears; it means the
+pass boundary is muddy, not that the command failed.
+
+`close-loop` archives the artifact set, bolt records, evidence logs, core
+copies, and a state snapshot marked `CLOSED`. Without `--next` it ends at
+`DONE`; with `--next` it reseeds the next loop at `SEED`.
+
+`drop` archives the run as discarded. It requires a non-empty reason and is
+non-destructive by default: product files stay untouched. The archive includes
+the contract artifacts, bolt records, evidence, core copies, a state snapshot
+marked `DROPPED`, `dropped.patch`, untracked-file copies, and a manifest.
+`--next` starts the next loop; omitting it ends at `DONE`. `--revert` is the
+explicit destructive escape hatch and `--force` only overrides ambiguous
+ownership when the user has explicitly accepted that risk. Never add `--next`,
+`--revert`, or `--force` unless the user chose it.
 
 ## Unconfigured gates
 
@@ -206,9 +249,9 @@ project's full power — never write them without the user seeing them first.
   come from the machine. Read the artifacts only to verify a claim that looks
   wrong, or when the user asks for depth.
 - Never ask more than 5 questions in a row without new information.
-- The recommendation comes from the artifacts (the scanner's, analyst's or
-  prototyper's own recommendation), not from your judgment. If you disagree with
-  it, say so explicitly and let the user decide.
+- The recommendation comes from the state machine's checkpoint contract, not
+  from your judgment. If you disagree with it, say so explicitly and let the
+  user decide.
 - Keep summaries factual: what the artifact says, what the options cost, what is
   unknown. Follow `.prumo/templates/style_guide.md` in your own writing.
 

@@ -29,9 +29,9 @@ ARTIFACT_FILES = [
     "00_seed.md", "01_spec.md", "02_evidence.md", "03_review.md",
 ]
 
-# The 2.0 machine has exactly three worker roles. Obsolete v1 profile sources
-# may still exist in the payload until the documentation cleanup, but they must
-# never be installed into a new workspace.
+# The 2.0 machine has exactly three worker roles, and the payload ships exactly
+# these profiles. Keep this list explicit so a removed role can never reappear
+# in a new workspace by accident.
 AGENT_PROFILE_FILES = [
     "prumo-specifier.md", "prumo-builder.md", "prumo-reviewer.md",
 ]

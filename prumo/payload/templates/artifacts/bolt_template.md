@@ -6,7 +6,7 @@
 - **Completed At:** `YYYY-MM-DDTHH:MM:SSZ`
 - **Spec Reference:** `.prumo/artifacts/01_spec.md`
 - **Attempt:** `1` <!-- Incremented if re-run after GATE failure, REVIEW block, or human steer -->
-- **Bolt Status:** `READY_FOR_GATE` <!-- READY_FOR_GATE | GATE_PASSED | REVIEW_APPROVED | NEEDS_REVISION -->
+- **Bolt Status:** `READY_FOR_GATE` <!-- Builder handoff state; CHECK decisions are recorded in Section 6 -->
 
 ---
 
@@ -14,7 +14,7 @@
 <!-- Must map directly to the corresponding Bolt section in `.prumo/artifacts/01_spec.md`. -->
 
 - **Bolt Title:** `<Bolt Title from 01_spec.md Section 4>`
-- **Trigger Context:** `INITIAL_BUILD` <!-- INITIAL_BUILD | GATE_RETRY | REVIEW_FIX | HUMAN_STEER -->
+- **Trigger Context:** `INITIAL_BUILD` <!-- INITIAL_BUILD | GATE_RETRY | REVIEW_FIX | HUMAN_STEER | SPEC_AMENDED -->
 - **Trigger Reference:** `None` <!-- e.g., .prumo/artifacts/last_error.txt or .prumo/artifacts/human_feedback.md -->
 - **Acceptance Criteria Addressed:** `AC-01`, `AC-02`
 
@@ -45,12 +45,12 @@
 
 ---
 
-## 4. Edge Cases, Constraints & Reviewer Notes
-<!-- Objective notes to assist the blind `reviewer` worker when inspecting `git diff`. -->
+## 4. Edge Cases, Constraints & Implementation Notes
+<!-- Objective notes for the record and for a later correction pass. The blind `reviewer` worker does not read this artifact while auditing the diff. -->
 
 - **Edge Cases Handled:** 
 - **New Dependencies Added:** `None` <!-- Must match `01_spec.md` Section 5 -->
-- **Exclusion Compliance:** Confirmed none of the out-of-scope items from `01_spec.md` Section 3 were implemented.
+- **Exclusion Compliance:** Confirmed none of the out-of-scope items from `01_spec.md` Section 2 were implemented.
 
 ---
 

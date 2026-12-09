@@ -94,7 +94,7 @@ def attempt_str(state, cfg):
 
 
 def _trans_str(frm, to, extra=""):
-    """The human-readable rendering of a stage transition ('Scan -> Choose scope')."""
+    """The human-readable rendering of a stage transition ('Spec approval -> Build')."""
     s = f"{stage_label(frm)} -> {stage_label(to)}"
     return f"{s} ({extra})" if extra else s
 
@@ -2026,7 +2026,8 @@ def dispatch_prompt(stage, state, cfg, ws):
         parts += [
             "Role: specifier",
             f"Loop: {loop_s}",
-            "Allowed inputs: .prumo/artifacts/00_seed.md + the existing repository",
+            "Allowed inputs: .prumo/artifacts/00_seed.md + the existing repository + "
+            "external references explicitly named in the seed",
             "Required outputs: .prumo/artifacts/01_spec.md",
             "Write the single frozen-candidate build contract using the canonical seven sections. "
             "Inspect the repository before filling Repo Baseline; replace every template placeholder "
@@ -2707,9 +2708,9 @@ def _opt(label, recommended, description, command):
 def _section_first_line(text, section):
     """The first non-empty prose line of a `## N.` section, '' when absent.
 
-    Used to quote an artifact's own framing (the intent's core purpose, the
-    prototype's primary unknown) back to the human, so the question names
-    the stake in the artifact's words, not the machine's.
+    Used when a question needs to quote an artifact's own framing back to the
+    human, so the question names the stake in the artifact's words, not the
+    machine's.
     """
     lines = text.split("\n")
     prefix = f"## {section}."
@@ -4163,7 +4164,7 @@ def cmd_gate(ws, args):
         _write_evidence(ws, state, cfg, tamper=False, gate_results=[], plugin_results=[],
                         verdict="FAIL", reason="BOLT_SCOPE",
                         bolt_exists=ws.bolt_path(bolt).exists(),
-                        isolation="SKIPPED", scope_status=scope_status,
+                        scope_status=scope_status,
                         out_of_scope=out_of_scope, allowed_files=allowed_files)
         _handle_failure(ws, state, "bolt scope check", EXIT_FAIL)
 
@@ -4372,13 +4373,13 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
     lines.append(f"| `bolts/bolt_{bolt:02d}.md` Presence | Exists | {'Exists' if bolt_exists else 'Missing'} | `{bolt_status}` |")
     # Bolt File Scope row (B2)
     if scope_status == "SKIPPED":
-        lines.append(f"| Bolt File Scope | allowed list from 04 §4 | changed paths | `SKIPPED` |")
+        lines.append(f"| Bolt File Scope | allowed list from 01_spec.md §4 | changed paths | `SKIPPED` |")
     elif scope_status == "NOT_RUN":
-        lines.append(f"| Bolt File Scope | allowed list from 04 §4 | no bolt_base | `NOT_RUN` |")
+        lines.append(f"| Bolt File Scope | allowed list from 01_spec.md §4 | no bolt_base | `NOT_RUN` |")
     elif scope_status == "FAIL":
-        lines.append(f"| Bolt File Scope | allowed list from 04 §4 | out-of-scope: {', '.join(out_of_scope)} | `FAIL` |")
+        lines.append(f"| Bolt File Scope | allowed list from 01_spec.md §4 | out-of-scope: {', '.join(out_of_scope)} | `FAIL` |")
     else:
-        lines.append(f"| Bolt File Scope | allowed list from 04 §4 | all in scope | `PASS` |")
+        lines.append(f"| Bolt File Scope | allowed list from 01_spec.md §4 | all in scope | `PASS` |")
     lines.append("")
     lines.append("---")
     lines.append("")
