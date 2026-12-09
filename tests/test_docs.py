@@ -17,6 +17,7 @@ CORE_PY = REPO_ROOT / "prumo" / "payload" / "core" / "prumo.py"
 PLUGIN = REPO_ROOT / "prumo" / "payload" / "plugins" / "web_visual.py"
 TEMPLATES = REPO_ROOT / "prumo" / "payload" / "templates"
 README = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+REFERENCE = (REPO_ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
 
 spec = importlib.util.spec_from_file_location("prumo_core", CORE_PY)
 prumo_core = importlib.util.module_from_spec(spec)
@@ -67,12 +68,12 @@ def _parse_frontmatter(path):
 class TestReadmeCoverage(unittest.TestCase):
     def test_every_implemented_command_is_named(self):
         for cmd in sorted(prumo_core.COMMANDS):
-            self.assertIn(cmd, README, f"command '{cmd}' missing from README")
+            self.assertIn(cmd, REFERENCE, f"command '{cmd}' missing from docs/REFERENCE.md")
 
     def test_command_reference_table_matches_cli(self):
         """The command reference table documents exactly the implemented commands."""
-        section = _readme_section(README, "Command reference")
-        self.assertTrue(section, "README has no 'Command reference' section")
+        section = _readme_section(REFERENCE, "Command reference")
+        self.assertTrue(section, "REFERENCE.md has no 'Command reference' section")
         documented = set()
         for line in section.splitlines():
             if not line.startswith("|") or "---" in line or "Command" in line:
@@ -87,20 +88,20 @@ class TestReadmeCoverage(unittest.TestCase):
         implemented = set(prumo_core.COMMANDS)
         self.assertEqual(
             documented, implemented,
-            f"README/CLI mismatch: undocumented {implemented - documented}, "
+            f"REFERENCE/CLI mismatch: undocumented {implemented - documented}, "
             f"phantom {documented - implemented}",
         )
         self.assertEqual(len(implemented), 19)
 
-    def test_every_exit_code_in_readme(self):
+    def test_every_exit_code_in_reference(self):
         for code, name in [(0, "success"), (1, "validation"), (2, "spec tamper"),
                            (3, "worker-mode"), (4, "did-not-run"), (5, "approver")]:
-            self.assertIn(f"| {code} |", README, f"exit code {code} row missing")
-            self.assertIn(name.split()[0].lower(), README.lower())
+            self.assertIn(f"| {code} |", REFERENCE, f"exit code {code} row missing")
+            self.assertIn(name.split()[0].lower(), REFERENCE.lower())
 
     def test_exit_code_table_matches_constants(self):
-        section = _readme_section(README, "Exit codes")
-        self.assertTrue(section, "README has no 'Exit codes' section")
+        section = _readme_section(REFERENCE, "Exit codes")
+        self.assertTrue(section, "REFERENCE.md has no 'Exit codes' section")
         documented = set()
         for line in section.splitlines():
             m = re.match(r"^\|\s*(\d+)\s*\|", line)
@@ -113,14 +114,25 @@ class TestReadmeCoverage(unittest.TestCase):
         self.assertEqual(documented, implemented,
                          f"documented {documented} != implemented {implemented}")
 
-    def test_readme_mentions_key_v2_features(self):
+    def test_readme_mentions_the_user_facing_moves(self):
+        """The evaluating human meets the moves and the experience, not the operatorship."""
         for needle in [
-            "next --json", "rework", "--approved-by", "PRUMO_APPROVER",
-            "doctor", "bolt_base", "timeout", "devin_guard", "core.md",
-            "worker_constraints", "{python}", "CHECK", "next-bolt",
-            "close-loop", "drop", "01_spec.md", "Commit between bolts",
+            "next --json", "core.md", "dashboard", "glossary",
+            "steer", "amend-spec", "next-bolt", "close-loop", "drop",
         ]:
             self.assertIn(needle, README, f"'{needle}' missing from README")
+
+    def test_reference_mentions_the_operator_surface(self):
+        for needle in [
+            "rework", "--approved-by", "PRUMO_APPROVER", "doctor", "bolt_base",
+            "timeout", "devin_guard", "worker_constraints", "{python}",
+            "01_spec.md", "Commit between bolts",
+        ]:
+            self.assertIn(needle, REFERENCE, f"'{needle}' missing from docs/REFERENCE.md")
+
+    def test_readme_points_at_the_reference(self):
+        self.assertIn("docs/REFERENCE.md", README,
+                      "the README must hand operators off to the reference")
 
     def test_readme_documents_the_core_and_roles(self):
         self.assertIn("core", README.lower())
@@ -138,16 +150,18 @@ class TestReadmeCoverage(unittest.TestCase):
                       "README must document the `prumo install <target>` invocation")
 
     def test_no_stale_product_or_v1_command_references(self):
-        for stale in ["devin_playbook", "mutation_check", "IMPLEMENTATION_SPEC",
-                      "core/prumo.py", "core/hooks/", "`choose`", "`proto`",
-                      "`finish-build`", "`confirm-deploy`"]:
-            self.assertNotIn(stale, README, f"stale reference '{stale}' in README")
-        for artifact in V1_ARTIFACTS:
-            self.assertNotIn(artifact, README, f"v1 artifact {artifact} still in README")
+        for doc, name in ((README, "README"), (REFERENCE, "REFERENCE.md")):
+            for stale in ["devin_playbook", "mutation_check", "IMPLEMENTATION_SPEC",
+                          "core/prumo.py", "core/hooks/", "`choose`", "`proto`",
+                          "`finish-build`", "`confirm-deploy`"]:
+                self.assertNotIn(stale, doc, f"stale reference '{stale}' in {name}")
+            for artifact in V1_ARTIFACTS:
+                self.assertNotIn(artifact, doc, f"v1 artifact {artifact} still in {name}")
 
     def test_no_devin_playbook_anywhere(self):
         self.assertFalse((TEMPLATES / "devin_playbook.md").exists())
         self.assertNotIn("devin_playbook", README)
+        self.assertNotIn("devin_playbook", REFERENCE)
 
 
 class TestFrontmatter(unittest.TestCase):
