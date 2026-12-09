@@ -6,6 +6,7 @@ Standard-library only. Reads the hook payload as JSON on stdin. Usage:
     python devin_guard.py record       # PostToolUse ask_user_question / AskUserQuestion
     python devin_guard.py exec-guard   # PreToolUse exec / Bash
     python devin_guard.py write-guard  # PreToolUse edit|write|apply_patch / Write|Edit|MultiEdit
+    python devin_guard.py read-guard   # PreToolUse read|grep|glob / Read|Grep|Glob
 
 Exit 0 allows the call; exit 2 blocks it, with the reason on stderr.
 The guard never blocks when it cannot understand the payload — the CLI's own
@@ -20,9 +21,8 @@ import sys
 from pathlib import Path
 
 HUMAN_COMMANDS = (
-    "seed", "choose", "proto", "approve-spec", "amend-spec", "next-bolt", "steer",
-    "finish-build", "confirm-deploy", "reset-breaker", "close-loop", "rework",
-    "core",
+    "seed", "approve-spec", "amend-spec", "next-bolt", "steer", "reset-breaker",
+    "close-loop", "drop", "rework", "core",
 )
 
 # Inline-code indicators that a script intends to write, not read.
@@ -32,19 +32,6 @@ PY_WRITE_INDICATORS = (
     "shutil.move", "os.replace", "os.rename", "os.remove", "os.unlink",
     "unlink", "rmtree", "truncate",
 )
-
-# Release verbs the publisher must never run — the human deploys.
-RELEASE_PATTERNS = (
-    (re.compile(r"(?:^|[\s;&|(])git\s+push(?:\s|$)"), "git push"),
-    (re.compile(r"(?:^|[\s;&|(])gh\s+pr\s+merge(?:\s|$)"), "gh pr merge"),
-    (re.compile(r"(?:^|[\s;&|(])gh\s+release\s+create(?:\s|$)"), "gh release create"),
-    (re.compile(r"(?:^|[\s;&|(])npm\s+publish(?:\s|$)"), "npm publish"),
-    (re.compile(r"(?:^|[\s;&|(])twine\s+upload(?:\s|$)"), "twine upload"),
-    (re.compile(r"(?:^|[\s;&|(])cargo\s+publish(?:\s|$)"), "cargo publish"),
-    (re.compile(r"(?:^|[\s;&|(])docker\s+push(?:\s|$)"), "docker push"),
-    (re.compile(r"(?:^|[\s;&|(])poetry\s+publish(?:\s|$)"), "poetry publish"),
-)
-
 
 def find_workspace():
     """Walk up from cwd looking for a .prumo directory."""
@@ -78,7 +65,7 @@ def approval_path(ws, session_id, prompt_id):
 # Stages in which amending a frozen spec is legal. This mirrors
 # AMEND_SPEC_STAGES in prumo.py (cmd_amend_spec); tests/test_devin_guard.py
 # pins the two together.
-SPEC_AMEND_STAGES = ("BUILD", "BOLT_CHECK")
+SPEC_AMEND_STAGES = ("BUILD", "CHECK", "GATE")
 
 
 def spec_is_frozen(ws):
@@ -129,23 +116,35 @@ def protected_path_reason(path_str, ws):
     if rel == ".sealed" or rel.startswith(".sealed/"):
         return ("sealed artifacts are hidden from review on purpose; "
                 ".prumo/.sealed/ is off limits in every mode")
+    # Workers execute inside a contract; they never rewrite the harness that
+    # enforces it. The human-steered orchestrator may still repair or update
+    # these files when the user asks, so this protection is worker-only.
+    if worker_mode() and (
+        rel in ("prumo.py", "config.json")
+        or rel in ("hooks", "plugins", "templates")
+        or rel.startswith(("hooks/", "plugins/", "templates/"))
+    ):
+        return f"{rel} is harness tooling; workers never edit it"
+
     # The core is the human's innermost ring. In the main human-steered
     # session the orchestrator may draft it from the user's answers (that is
     # the designed exception); workers never touch it.
     if worker_mode() and rel in ("core.md", "core.json"):
         return f"{rel} is human-owned; workers never edit the project core"
-    if rel == "artifacts/04_spec.md" and spec_is_frozen(ws):
+    if rel == "artifacts/01_spec.md" and spec_is_frozen(ws):
         # The freeze is enforced by the CLI: `gate` compares the SHA-256 digest
-        # and exits 2 on any edit that did not come through `amend-spec`. This
-        # hook therefore only answers "is editing legal *right now*". It is, at
-        # BUILD and BOLT_CHECK — the stages `amend-spec` accepts — because that
-        # is the documented amend flow: edit 04_spec.md, then amend-spec to
-        # re-freeze and audit it. Blocking the edit everywhere made that flow
-        # impossible for `edit`-tool users while shell heredocs slipped past it.
+        # and exits 2 on any edit that did not come through `amend-spec`. A
+        # frozen contract is never worker-editable; builders implement it and
+        # reviewers audit it, they do not rewrite it.
+        if worker_mode():
+            return "01_spec.md is frozen; workers never edit it after human approval"
+        # In the human session the documented amend flow is "edit 01_spec.md,
+        # then amend-spec to re-freeze and audit it", so editing is legal only
+        # in the stages where amend-spec can ratify the edit.
         if state_stage(ws) in SPEC_AMEND_STAGES:
             return None
-        return ("04_spec.md is frozen; amending is legal only at BUILD or "
-                "BOLT_CHECK via amend-spec")
+        return ("01_spec.md is frozen; amending is legal only at BUILD, CHECK, "
+                "or GATE via amend-spec")
     return None
 
 
@@ -310,10 +309,62 @@ def _sealed_read_targets_protected(command, ws):
     return None
 
 
+def _shell_token_at(command, start):
+    """Read a shell word starting at start, honoring quotes. Best effort."""
+    token = []
+    quote = ""
+    i = start
+    while i < len(command):
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            else:
+                token.append(ch)
+        elif ch in "'\"":
+            quote = ch
+        elif ch.isspace() or ch in ";&|<>()":
+            break
+        else:
+            token.append(ch)
+        i += 1
+    return "".join(token)
+
+
+def _shell_redirection_targets(command):
+    """Targets of `>`/`>>` outside quotes, preserving quoted target paths."""
+    targets = []
+    quote = ""
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch == ">":
+            j = i + 1
+            if j < len(command) and command[j] == ">":
+                j += 1
+            while j < len(command) and command[j].isspace():
+                j += 1
+            # 2>&1 duplicates a descriptor; it does not write a file path.
+            if j < len(command) and command[j] != "&":
+                target = _shell_token_at(command, j)
+                if target:
+                    targets.append(target)
+        i += 1
+    return targets
+
+
 def _exec_targets_protected(command, ws):
     """Heuristic: shell redirection or in-place tools writing to protected paths."""
-    for m in re.finditer(r"(?:>>?|tee\s+|sed\s+-i[^\n]*?)\s*([^\s;&|]+)", command):
-        reason = protected_path_reason(m.group(1), ws)
+    # Redirection operators inside quotes are prose, not shell syntax. The scan
+    # is quote-aware so commit messages do not false-positive, while command-
+    # specific cp/mv/rm/python checks below still inspect the original words.
+    for target in _shell_redirection_targets(command):
+        reason = protected_path_reason(target, ws)
         if reason:
             return reason
     reason = _sealed_read_targets_protected(command, ws)
@@ -346,20 +397,6 @@ def _exec_targets_protected(command, ws):
     return None
 
 
-def _unquoted(command):
-    """Drop quoted spans so verbs inside commit messages/prose do not match."""
-    return re.sub(r"'[^']*'|\"[^\"]*\"", " ", command)
-
-
-def _release_command(command):
-    """Name of a destructive release verb in command, or None."""
-    flat = _unquoted(command)
-    for pattern, label in RELEASE_PATTERNS:
-        if pattern.search(flat):
-            return label
-    return None
-
-
 def cmd_exec_guard(payload):
     ws = find_workspace()
     if ws is None:
@@ -373,22 +410,21 @@ def cmd_exec_guard(payload):
     if reason:
         block(reason)
 
-    # 2. release verbs belong to the human once the loop reaches PUBLISH
-    if state_stage(ws) == "PUBLISH":
-        release = _release_command(command)
-        if release:
-            block(
-                f"'{release}' is the human's step: at PUBLISH the publisher prepares "
-                "the release runbook (07_release.md) and the human deploys. Show the "
-                "runbook and ask the user (ask_user_question) instead of deploying."
-            )
-
-    # 3. human-only prumo.py commands need an approval record for this turn
+    # 2. human-only prumo.py commands need an approval record for this turn
     if "prumo.py" not in command:
         sys.exit(0)
     invoked = [t for t in HUMAN_COMMANDS if re.search(r"(?:^|\s)" + re.escape(t) + r"(?:\s|$)", command)]
+    if "core" in invoked and not re.search(r"(?:^|\s)--(?:init|render-md)(?:\s|$)", command):
+        # bare `core` and `core --check` only validate; they write nothing and
+        # need no human approval checkpoint.
+        invoked.remove("core")
     if not invoked:
         sys.exit(0)
+    if worker_mode():
+        block(
+            f"workers never run human decision commands ('{'/'.join(invoked)}'); "
+            "return the work to the orchestrator instead."
+        )
     session_id = payload.get("session_id", "")
     prompt_id = payload.get("prompt_id", "")
     record = approval_path(ws, session_id, prompt_id) if session_id and prompt_id else None
@@ -438,6 +474,42 @@ def cmd_write_guard(payload):
     sys.exit(0)
 
 
+def _read_targets(payload):
+    """Filesystem targets of read/grep/glob tool payloads, across platforms."""
+    ti = payload.get("tool_input") or {}
+    if not isinstance(ti, dict):
+        return []
+    targets = []
+
+    def add(value):
+        if isinstance(value, str) and value:
+            targets.append(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item:
+                    targets.append(item)
+
+    for key in ("file_path", "path", "notebook_path", "glob", "glob_pattern"):
+        add(ti.get(key))
+    tool_name = payload.get("tool_name")
+    if isinstance(tool_name, str) and tool_name.lower() == "glob":
+        # In Glob the search pattern itself is a filesystem pattern. In Grep it
+        # is the text regex instead, so it is deliberately not included there.
+        add(ti.get("pattern"))
+    return targets
+
+
+def cmd_read_guard(payload):
+    ws = find_workspace()
+    if ws is None:
+        sys.exit(0)
+    for path_str in _read_targets(payload):
+        reason = protected_path_reason(path_str, ws)
+        if reason and "sealed" in reason:
+            block(reason)
+    sys.exit(0)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(0)
@@ -452,6 +524,8 @@ def main():
             cmd_exec_guard(payload)
         elif mode == "write-guard":
             cmd_write_guard(payload)
+        elif mode == "read-guard":
+            cmd_read_guard(payload)
     except SystemExit:
         raise
     except Exception:

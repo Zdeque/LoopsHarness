@@ -29,6 +29,13 @@ ARTIFACT_FILES = [
     "00_seed.md", "01_spec.md", "02_evidence.md", "03_review.md",
 ]
 
+# The 2.0 machine has exactly three worker roles. Obsolete v1 profile sources
+# may still exist in the payload until the documentation cleanup, but they must
+# never be installed into a new workspace.
+AGENT_PROFILE_FILES = [
+    "prumo-specifier.md", "prumo-builder.md", "prumo-reviewer.md",
+]
+
 
 def load_default_config():
     """Load DEFAULT_CONFIG from payload/core/prumo.py via importlib (single source of truth)."""
@@ -211,12 +218,12 @@ def copy_platform_files(target, platform):
         # skill
         copy_file(devin_src / "skills" / "prumo" / "SKILL.md",
                   devin_dest / "skills" / "prumo" / "SKILL.md", overwrite=True)
-        # agent profiles
+        # v2 agent profiles (never the removed v1 roles)
         agents_dir = devin_src / "agents"
-        if agents_dir.is_dir():
-            for f in sorted(agents_dir.iterdir()):
-                if f.is_file() and f.name.startswith("prumo-") and f.name.endswith(".md"):
-                    copy_file(f, devin_dest / "agents" / f.name, overwrite=True)
+        for name in AGENT_PROFILE_FILES:
+            src = agents_dir / name
+            if src.is_file():
+                copy_file(src, devin_dest / "agents" / name, overwrite=True)
         # hook guard script -> .prumo/hooks/devin_guard.py
         copy_file(CORE_DIR / "hooks" / "devin_guard.py",
                   target / ".prumo" / "hooks" / "devin_guard.py",

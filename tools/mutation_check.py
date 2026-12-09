@@ -90,10 +90,10 @@ MUTATIONS = [
         ["tests.test_core", "tests.test_core_gate"],
     ),
     (
-        "release guard fires in every stage",
+        "workers may run human decision commands",
         GUARD,
-        '    if state_stage(ws) == "PUBLISH":\n',
-        "    if True:\n",
+        '    if worker_mode():\n        block(\n',
+        '    if False:\n        block(\n',
         ["tests.test_devin_guard"],
     ),
     (
