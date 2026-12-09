@@ -4,6 +4,7 @@
 - **Created At:** `YYYY-MM-DD`
 - **Status:** `DRAFT` <!-- Change to READY or run `python .prumo/prumo.py seed` when filled -->
 - **Approved By:** `PENDING`
+- **Approved At:** `PENDING`
 
 <!-- The project is concentric rings. The innermost ring is `.prumo/core.md` — what the project is about, what it solves, what survives every cut. This seed is the next ring out: one loop in service of that core. If `.prumo/core.md` does not exist yet, write it first — the core interview comes before this one. -->
 
@@ -34,7 +35,7 @@
 ---
 
 ## 4. References — With the Why
-<!-- Loop-specific references: existing repository paths, competitor URLs, design references, or prior Loop learnings the `scanner` worker should inspect. A reference without its why is decoration — say what the scanner should take from it. Project-level inspirations belong in `.prumo/core.md`, not here. -->
+<!-- Loop-specific references: existing repository paths, competitor URLs, design references, or prior Loop learnings the `specifier` worker should inspect. A reference without its why is decoration — say what the scanner should take from it. Project-level inspirations belong in `.prumo/core.md`, not here. -->
 
 - **Reference 1:**  — *why:* 
 - **Reference 2:**  — *why:* 
@@ -52,7 +53,7 @@
 ---
 
 ## 6. Questions for the `scanner` Worker
-<!-- Specific unknowns you want the `scanner` to investigate before proposing scope candidates in `01_sinais.md`. -->
+<!-- Specific unknowns you want the `specifier` to investigate before proposing the build contract in `01_spec.md`. -->
 
 1. 
 2. 

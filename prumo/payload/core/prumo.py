@@ -27,17 +27,19 @@ from pathlib import Path
 # --------------------------------------------------------------------------- #
 
 # Stages where `advance` is a valid command.
-ADVANCE_STAGES = {
-    "SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW",
-    "PUBLISH", "MEASURE",
-}
+ADVANCE_STAGES = {"SPEC", "BUILD", "REVIEW"}
 
 # The machine's full path, in order. Used by `status` to show where the human is.
 STAGE_ORDER = [
-    "SEED", "SCAN", "CHOOSE_SCOPE", "PROTOTYPE", "PROTO_CHECK", "SPEC",
-    "SPEC_APPROVAL", "BUILD", "GATE", "REVIEW", "BOLT_CHECK", "PUBLISH",
-    "DEPLOY_CONFIRM", "MEASURE", "CLOSE_LOOP", "DONE",
+    "SEED", "SPEC", "SPEC_APPROVAL", "BUILD", "GATE", "REVIEW", "CHECK", "DONE",
 ]
+
+# Prumo 1.x stages. There is no migration path: encountering one means this
+# workspace belongs to the old machine and must be reinitialized or upgraded.
+REMOVED_STAGES = {
+    "SCAN", "CHOOSE_SCOPE", "PROTOTYPE", "PROTO_CHECK", "BOLT_CHECK",
+    "PUBLISH", "DEPLOY_CONFIRM", "MEASURE", "CLOSE_LOOP",
+}
 
 # Human-facing display names. The tokens (stage names, directives, state keys,
 # artifact filenames, audit events) are the machine contract and never change;
@@ -45,20 +47,12 @@ STAGE_ORDER = [
 # "loop" displays as "run", "bolt" as "build pass", "retries" as attempts.
 STAGE_LABELS = {
     "SEED": "Seed",
-    "SCAN": "Scan",
-    "CHOOSE_SCOPE": "Choose scope",
-    "PROTOTYPE": "Prototype",
-    "PROTO_CHECK": "Prototype check",
     "SPEC": "Spec",
     "SPEC_APPROVAL": "Spec approval",
     "BUILD": "Build",
     "GATE": "Gate",
     "REVIEW": "Review",
-    "BOLT_CHECK": "Build pass check",
-    "PUBLISH": "Publish",
-    "DEPLOY_CONFIRM": "Deploy confirm",
-    "MEASURE": "Measure",
-    "CLOSE_LOOP": "Close run",
+    "CHECK": "Check",
     "DONE": "Done",
 }
 
@@ -72,7 +66,7 @@ DIRECTIVE_LABELS = {
 
 
 def stage_label(stage):
-    """The human-facing name of a stage token ('BOLT_CHECK' -> 'Build pass check')."""
+    """The human-facing name of a stage token ('SPEC_APPROVAL' -> 'Spec approval')."""
     return STAGE_LABELS.get(stage, stage)
 
 
@@ -107,16 +101,10 @@ def _trans_str(frm, to, extra=""):
 # of `next` uses this to tell a hand-driving user what to write, because the
 # worker brief alone says "never run next/advance" and never names the role.
 ROLE_OUTPUTS = {
-    "SCAN": ("scanner", ".prumo/artifacts/01_sinais.md"),
-    "PROTOTYPE": ("prototyper",
-                  ".prumo/artifacts/02_prototype_log.md and files under .prumo/prototypes/loop_XX/"),
-    "SPEC": ("specifier", ".prumo/artifacts/03_intent.md and .prumo/artifacts/04_spec.md"),
+    "SPEC": ("specifier", ".prumo/artifacts/01_spec.md"),
     "BUILD": ("builder",
               ".prumo/artifacts/bolts/bolt_XX.md, the production code, and its tests"),
-    "REVIEW": ("reviewer", ".prumo/artifacts/06_review.md"),
-    "PUBLISH": ("publisher", ".prumo/artifacts/07_release.md"),
-    "MEASURE": ("analyst",
-                ".prumo/artifacts/08_medicoes.md and .prumo/artifacts/09_next_loop.md"),
+    "REVIEW": ("reviewer", ".prumo/artifacts/03_review.md"),
 }
 
 DEFAULT_CONFIG = {
@@ -138,8 +126,8 @@ DEFAULT_CONFIG = {
         }
     ],
     "worker_constraints": [
-        "Never modify .prumo/artifacts/04_spec.md after human approval.",
-        "Keep each Bolt focused on the files listed in 04_spec.md Section 4.",
+        "Never modify .prumo/artifacts/01_spec.md after human approval.",
+        "Keep each Bolt focused on the files listed in 01_spec.md Section 4.",
     ],
     # Optional headless worker execution. "subagent" (the default) means the
     # orchestrator dispatches a sub-session, exactly as before; any other value
@@ -152,11 +140,9 @@ DEFAULT_STATE = {
     "loop": 1,
     "stage": "SEED",
     "bolt": 1,
-    "proto_round": 1,
     "retries": 0,
     "awaiting_human": True,
     "circuit_broken": False,
-    "selected_scope": "",
     "spec_hash": "",
     "updated_at": "",
     "bolt_base": "",
@@ -176,11 +162,7 @@ DEFAULT_STATE = {
     "sealed_files": [],
 }
 
-ARTIFACT_FILES = [
-    "00_seed.md", "01_sinais.md", "02_prototype_log.md", "03_intent.md",
-    "04_spec.md", "05_evidence.md", "06_review.md", "07_release.md",
-    "08_medicoes.md", "09_next_loop.md",
-]
+ARTIFACT_FILES = ["00_seed.md", "01_spec.md", "02_evidence.md", "03_review.md"]
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -270,10 +252,6 @@ class Workspace:
         return self.workspace / "artifacts"
 
     @property
-    def prototypes_dir(self):
-        return self.workspace / "prototypes"
-
-    @property
     def history_dir(self):
         return self.workspace / "history"
 
@@ -307,9 +285,6 @@ class Workspace:
 
     def bolt_path(self, bolt):
         return self.bolts_dir / f"bolt_{bolt:02d}.md"
-
-    def proto_dir(self, loop):
-        return self.prototypes_dir / f"loop_{loop:02d}"
 
     def history_loop_dir(self, loop):
         return self.history_dir / f"loop_{loop:02d}"
@@ -425,15 +400,87 @@ def _find_section_lines(text, heading_prefix):
     return start, end
 
 
-def lint_spec(text):
-    """B3: lint 04_spec.md. Returns a list of error strings (empty = ok).
 
-    Checks Section 3 (Acceptance Criteria) and Section 4 (Bolt Execution Plan).
-    HTML comments are stripped before checking.
+def lint_spec(text):
+    """Lint the v2 build contract in 01_spec.md.
+
+    The machine checks the parts that make the contract executable: concrete
+    objective/baseline/constraints, binary acceptance criteria, a bolt plan
+    with file scopes, and no unresolved template placeholders in the bolt plan.
+    Returns a list of error strings (empty means valid).
     """
     errors = []
     body = _strip_html_comments(text)
     lines = body.split("\n")
+
+    def section_lines(prefix):
+        start, end = _find_section_lines(body, prefix)
+        if start is None:
+            return []
+        return lines[start:end if end is not None else len(lines)]
+
+    def field_value(sec_lines, label):
+        pat = re.compile(r"^- \*\*" + re.escape(label) + r":\*\*[ \t]*(.*)$")
+        for ln in sec_lines:
+            m = pat.match(ln)
+            if m:
+                return m.group(1).strip().strip("`")
+        return ""
+
+    def unresolved(value):
+        value = value.strip()
+        if not value:
+            return True
+        if re.fullmatch(r"\([^)]*\)", value):
+            return True
+        if re.fullmatch(r"(?:`?<[^`>]+>`?\s*)+", value):
+            return True
+        return False
+
+    # Sections 1 and 2 carry the minimum context a builder/reviewer needs.
+    s1 = section_lines("## 1.")
+    if not s1:
+        errors.append("Section 1 (Objective, Repo Baseline & Success Signal) is missing")
+    else:
+        for label in (
+            "Objective",
+            "Target User & Context",
+            "Repo Baseline",
+            "Success Signal / Measurement Anchor",
+        ):
+            if unresolved(field_value(s1, label)):
+                errors.append(f"Section 1 field '{label}' is empty or still a template placeholder")
+
+    s2 = section_lines("## 2.")
+    if not s2:
+        errors.append("Section 2 (Constraints & Explicit Exclusions) is missing")
+    else:
+        for label in ("Hard Constraints", "Forbidden Approaches"):
+            if unresolved(field_value(s2, label)):
+                errors.append(f"Section 2 field '{label}' is empty or still a template placeholder")
+        exclusion_rows = []
+        for ln in s2:
+            m = re.match(r"^\s*\d+\.\s+\*\*Exclusion\s+\d+:\*\*\s*(.*)$", ln)
+            if m:
+                exclusion_rows.append(m.group(1).strip())
+        explicit_none = any(
+            re.match(r"none\s*[—–-]\s*\S+", ln.strip(), re.I)
+            for ln in s2
+        )
+        filled_rows = [
+            row for row in exclusion_rows
+            if row and not re.fullmatch(r"[—–-]?\s*\*?Reason:\*?\s*", row)
+            and not re.search(r"<[^>]+>", row) and "path/to/" not in row
+        ]
+        if not explicit_none and not filled_rows:
+            errors.append(
+                "Section 2 must name at least one exclusion with a reason, or explicitly "
+                "write 'None — <reason>'"
+            )
+        for row in exclusion_rows:
+            if re.search(r"<[^>]+>", row) or "path/to/" in row:
+                errors.append("Section 2 exclusions contain template placeholders")
+                break
 
     # --- Section 3: Acceptance Criteria ---
     s3_start, s3_end = _find_section_lines(body, "## 3.")
@@ -443,7 +490,6 @@ def lint_spec(text):
     else:
         s3_lines = lines[s3_start:s3_end]
 
-    # find the AC table rows: lines starting with | `AC-<digits>`
     ac_rows = []
     in_table = False
     for ln in s3_lines:
@@ -451,16 +497,13 @@ def lint_spec(text):
             in_table = True
             ac_rows.append(ln)
         elif in_table and ln.startswith("|") and not re.match(r"^\|[\s:|-]+\|?\s*$", ln):
-            # could still be a data row that doesn't start with `AC-`
             continue
         elif in_table and not ln.startswith("|"):
             in_table = False
     if not ac_rows:
         errors.append("Section 3 must have at least 1 acceptance-criterion row (e.g. `AC-01`)")
 
-    # parse each AC row: | ID | Requirement | Method | Target Bolt |
     valid_methods = {"UNIT_TEST", "GATE_CMD", "VISUAL_PROOF", "DIFF_AUDIT"}
-    # collect bolt headings from §4 for Target Bolt validation
     s4_start, s4_end = _find_section_lines(body, "## 4.")
     bolt_headings = set()
     if s4_start is not None:
@@ -471,7 +514,6 @@ def lint_spec(text):
 
     for row in ac_rows:
         cells = [c.strip() for c in row.split("|")]
-        # cells[0] is empty (leading |), cells[-1] empty (trailing |)
         cells = [c for c in cells if c != ""]
         if len(cells) < 4:
             errors.append(f"AC row has too few columns: {row.strip()}")
@@ -480,24 +522,17 @@ def lint_spec(text):
         requirement = cells[1]
         method = cells[2].strip("` ")
         target = cells[3]
-
-        # requirement must contain no subjective word
         low_req = requirement.lower()
         for term in SUBJECTIVE_WORDS:
             pat = r"(?<![\w-])" + re.escape(term) + r"(?![\w-])"
             if re.search(pat, low_req):
                 errors.append(f"{ac_id}: requirement contains subjective word '{term}': {requirement.strip()}")
-        # no path/to/ or <...> placeholders in the requirement
         if "path/to/" in requirement:
             errors.append(f"{ac_id}: requirement contains 'path/to/' placeholder")
         if re.search(r"<[^>]+>", requirement):
             errors.append(f"{ac_id}: requirement contains a <...> placeholder")
-
-        # method must be valid
         if method not in valid_methods:
             errors.append(f"{ac_id}: method must be one of {sorted(valid_methods)}, got '{method}'")
-
-        # Target Bolt: comma-separated, each is 'All Bolts' or 'Bolt N' with a heading in §4
         targets = [t.strip().strip("`") for t in target.split(",") if t.strip()]
         if not targets:
             errors.append(f"{ac_id}: Target Bolt is empty")
@@ -507,10 +542,8 @@ def lint_spec(text):
             m = re.fullmatch(r"Bolt\s+0*(\d+)", t)
             if not m:
                 errors.append(f"{ac_id}: invalid Target Bolt '{t}' (expected 'All Bolts' or 'Bolt N')")
-            else:
-                n = int(m.group(1))
-                if n not in bolt_headings:
-                    errors.append(f"{ac_id}: Target Bolt 'Bolt {n}' has no heading in Section 4")
+            elif int(m.group(1)) not in bolt_headings:
+                errors.append(f"{ac_id}: Target Bolt 'Bolt {int(m.group(1))}' has no heading in Section 4")
 
     # --- Section 4: Bolt Execution Plan ---
     if s4_start is None:
@@ -525,7 +558,6 @@ def lint_spec(text):
             for bi, start in enumerate(bolt_starts):
                 end = bolt_starts[bi + 1] if bi + 1 < len(bolt_starts) else len(s4_lines)
                 block = s4_lines[start:end]
-                # find "Files Allowed to Create/Modify"
                 has_files = False
                 has_bullet = False
                 for ln in block:
@@ -533,74 +565,29 @@ def lint_spec(text):
                         has_files = True
                         continue
                     if has_files and re.match(r"^\s+-\s+", ln):
-                        has_bullet = True
-                        break
+                        entry = ln.split("-", 1)[1].strip().strip("`")
+                        if entry and "path/to/" not in entry and not re.search(r"<[^>]+>", entry):
+                            has_bullet = True
+                            break
                 if not has_files:
                     errors.append("Section 4 bolt is missing 'Files Allowed to Create/Modify'")
                 elif not has_bullet:
-                    errors.append("Section 4 bolt has no allowed-file bullets")
+                    errors.append("Section 4 bolt has no real allowed-file bullets")
+        sec4_text = "\n".join(s4_lines)
+        if "path/to/" in sec4_text:
+            errors.append("Section 4 contains 'path/to/' placeholder")
+        # In v2 the bolt plan is executable input, so placeholders are invalid
+        # even when the author wrapped them in backticks.
+        if re.search(r"<[^>]+>", sec4_text):
+            errors.append("Section 4 contains a <...> placeholder")
 
-    # no path/to/ or <...> placeholders in §3/§4
     if s3_start is not None:
         sec3_text = "\n".join(lines[s3_start:s3_end if s3_end is not None else len(lines)])
         if "path/to/" in sec3_text:
-            errors.append("Section 3/4 contains 'path/to/' placeholder")
-        if re.search(r"<[^>]+>", sec3_text):
-            # only flag real placeholders, not backtick-wrapped code
-            # strip backticks first
-            plain = re.sub(r"`[^`]*`", "", sec3_text)
-            if re.search(r"<[^>]+>", plain):
-                errors.append("Section 3/4 contains a <...> placeholder")
-    if s4_start is not None:
-        sec4_text = "\n".join(lines[s4_start:s4_end if s4_end is not None else len(lines)])
-        if "path/to/" in sec4_text:
-            errors.append("Section 4 contains 'path/to/' placeholder")
-
-    return errors
-
-
-def lint_metrics(text):
-    """B4: lint 08_medicoes.md Section 2 data rows. Returns list of error strings."""
-    errors = []
-    body = _strip_html_comments(text)
-    lines = body.split("\n")
-    s2_start, s2_end = _find_section_lines(body, "## 2.")
-    if s2_start is None:
-        return errors  # absent section -> warn elsewhere, not error here
-    sec_lines = lines[s2_start:s2_end if s2_end is not None else len(lines)]
-    # find the table: header row, separator row, then data rows
-    data_rows = []
-    in_table = False
-    past_sep = False
-    for ln in sec_lines:
-        if ln.startswith("|") and "Metric" in ln and "Target" in ln:
-            in_table = True
-            continue
-        if in_table and re.match(r"^\|[\s:|-]+\|?\s*$", ln):
-            past_sep = True
-            continue
-        if past_sep and ln.startswith("|"):
-            data_rows.append(ln)
-        elif past_sep and not ln.startswith("|") and not ln.strip().startswith("<!--"):
-            break
-    for row in data_rows:
-        cells = [c.strip() for c in row.split("|")]
-        cells = [c for c in cells if c != ""]
-        if len(cells) < 6:
-            continue  # skip malformed
-        metric = cells[0].strip("` ")
-        observed = cells[2]
-        date = cells[3].strip("` ")
-        source = cells[4].strip("` ")
-        if "NOT MEASURED" in observed:
-            continue
-        # need a real date YYYY-MM-DD (not the literal YYYY-MM-DD)
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
-            errors.append(f"metric '{metric}': Measured Date must be a real YYYY-MM-DD date, got '{date}'")
-        if not source:
-            errors.append(f"metric '{metric}': Source is empty")
-        if re.search(r"<[^>]+>", source):
-            errors.append(f"metric '{metric}': Source contains a <...> placeholder")
+            errors.append("Section 3 contains 'path/to/' placeholder")
+        plain = re.sub(r"`[^`]*`", "", sec3_text)
+        if re.search(r"<[^>]+>", plain):
+            errors.append("Section 3 contains a <...> placeholder")
     return errors
 
 
@@ -791,67 +778,8 @@ def _count_open_questions(text, section_heading_prefix):
     return count
 
 
-def lint_scan_checks(text):
-    """C3 Checks for SCAN advance (01_sinais.md). Returns list of error strings.
-
-    - At least 2 real `### Option X:` headings whose title isn't a `<...>` placeholder.
-    - Recommended Option names an existing option (or is absent -> warn, not error).
-    - At most 5 non-empty numbered items under '### Open Questions for Human'.
-    Absent fields/sections -> warning (returned as 'warning: ...' strings the
-    caller prints to stderr but does not fail on).
-    """
-    errors = []
-    warnings = []
-    body = _strip_html_comments(text)
-    lines = body.split("\n")
-
-    # find Option headings
-    option_re = re.compile(r"^###\s+Option\s+([A-Z]):\s*(.*)$")
-    options = {}  # letter -> title
-    for ln in lines:
-        m = option_re.match(ln)
-        if m:
-            letter = m.group(1)
-            title = m.group(2).strip()
-            options[letter] = title
-    real_options = []
-    for letter, title in options.items():
-        if re.search(r"<[^>]+>", title):
-            continue  # placeholder title
-        real_options.append(letter)
-    if len(real_options) < 2:
-        errors.append(
-            "Section 4 must have at least 2 `### Option X:` headings with real "
-            "(non-placeholder) titles"
-        )
-
-    # Recommended Option
-    rec_m = re.search(r"^\- \*\*Recommended Option:\*\*\s*`?([^`\n]*)`?", body, re.M)
-    if rec_m is None:
-        warnings.append("Recommended Option field is absent (warning)")
-    else:
-        rec = rec_m.group(1).strip()
-        if rec == "PENDING" or not rec:
-            warnings.append("Recommended Option is PENDING or empty (warning)")
-        else:
-            m = re.fullmatch(r"Option\s+([A-Z])", rec, re.I)
-            if not m:
-                errors.append(f"Recommended Option '{rec}' is not a valid 'Option X' reference")
-            elif m.group(1) not in options:
-                errors.append(f"Recommended Option 'Option {m.group(1)}' does not name an existing option")
-
-    # Open Questions: at most 5
-    n = _count_open_questions(text, "## 6.")
-    if n == -1:
-        warnings.append("Open Questions section is absent (warning)")
-    elif n > 5:
-        errors.append(f"Section 6 'Open Questions for Human' has {n} items; at most 5 allowed")
-
-    return errors, warnings
-
-
 def lint_spec_open_questions(text):
-    """C3 Checks for SPEC advance (03_intent.md). Returns (errors, warnings)."""
+    """C3 checks for SPEC advance (01_spec.md). Returns (errors, warnings)."""
     errors = []
     warnings = []
     n = _count_open_questions(text, "## 7.")
@@ -953,6 +881,20 @@ def load_state(ws):
         die(f"state.json not found at {ws.state_path}. Run 'init' first.", EXIT_FAIL)
     except json.JSONDecodeError as exc:
         die(f"state.json is corrupt: {exc}", EXIT_FAIL)
+    stage = state.get("stage")
+    if stage in REMOVED_STAGES:
+        die(
+            f"workspace uses removed Prumo 1.x stage '{stage}'. Prumo 2.0 has no "
+            "migration path for the 16-stage machine; reinitialize the workspace "
+            "or upgrade with an explicit migration before continuing.",
+            EXIT_FAIL,
+        )
+    if stage not in STAGE_ORDER:
+        die(
+            f"state.json has unknown stage '{stage}'. Restore a valid Prumo 2.0 "
+            "state or reinitialize the workspace.",
+            EXIT_FAIL,
+        )
     # Backward compatibility: a workspace written before state versioning has
     # no version fields. Detect that BEFORE the DEFAULT_STATE fill below — once
     # the fill has run, a legacy file is indistinguishable from a fresh one.
@@ -1046,6 +988,10 @@ def load_config(ws):
     return cfg
 
 
+def _config_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def validate_config(cfg):
     if not isinstance(cfg, dict):
         die("config.json: top-level value must be an object.")
@@ -1054,15 +1000,17 @@ def validate_config(cfg):
             die(f"config.json: missing required field '{field}'.")
     if not isinstance(cfg["project_name"], str):
         die("config.json: 'project_name' must be a string.")
-    if not isinstance(cfg["max_retries"], int) or cfg["max_retries"] < 0:
+    if not _config_int(cfg["max_retries"]) or cfg["max_retries"] < 0:
         die("config.json: 'max_retries' must be an integer >= 0.")
     # Optional: gate_timeout_sec
     if "gate_timeout_sec" in cfg:
-        if not isinstance(cfg["gate_timeout_sec"], int) or cfg["gate_timeout_sec"] <= 0:
+        if not _config_int(cfg["gate_timeout_sec"]) or cfg["gate_timeout_sec"] <= 0:
             die("config.json: 'gate_timeout_sec' must be a positive integer.")
     # Optional: scope_check
-    if "scope_check" in cfg and not isinstance(cfg["scope_check"], bool):
-        die("config.json: 'scope_check' must be a bool.")
+    if "scope_check" in cfg and (
+        not isinstance(cfg["scope_check"], bool) or isinstance(cfg["scope_check"], int) and cfg["scope_check"] not in (True, False)
+    ):
+        die("config.json: 'scope_check' must be a boolean true/false, not a string or number.")
     # Optional: approvers
     if "approvers" in cfg:
         if not isinstance(cfg["approvers"], list) or not all(
@@ -1077,7 +1025,7 @@ def validate_config(cfg):
         if not isinstance(g["name"], str) or not isinstance(g["cmd"], str):
             die(f"config.json: gates[{i}].name and .cmd must be strings.")
         if "timeout_sec" in g:
-            if not isinstance(g["timeout_sec"], int) or g["timeout_sec"] <= 0:
+            if not _config_int(g["timeout_sec"]) or g["timeout_sec"] <= 0:
                 die(f"config.json: gates[{i}].timeout_sec must be a positive integer.")
     if not isinstance(cfg["plugins"], list):
         die("config.json: 'plugins' must be a list.")
@@ -1090,7 +1038,7 @@ def validate_config(cfg):
         if not isinstance(p["enabled"], bool):
             die(f"config.json: plugins[{i}].enabled must be a bool.")
         if "timeout_sec" in p:
-            if not isinstance(p["timeout_sec"], int) or p["timeout_sec"] <= 0:
+            if not _config_int(p["timeout_sec"]) or p["timeout_sec"] <= 0:
                 die(f"config.json: plugins[{i}].timeout_sec must be a positive integer.")
     if not isinstance(cfg["worker_constraints"], list) or not all(
         isinstance(x, str) for x in cfg["worker_constraints"]
@@ -1204,7 +1152,7 @@ def spec_digest(path):
 
 
 def write_spec_digests(path, digest):
-    """Write the digest into both digest lines of 04_spec.md, wrapped in backticks."""
+    """Write the digest into both digest lines of 01_spec.md, wrapped in backticks."""
     with open(path, "r", encoding="utf-8") as fh:
         text = fh.read()
     text = re.sub(
@@ -1288,16 +1236,16 @@ def seed_artifacts(ws, loop):
         else:
             # minimal stub
             stub = f"# {name}\n\nLoop {loop:02d}\n"
-            if name == "06_review.md":
+            if name == "03_review.md":
                 stub = "STATUS: PENDING\n\n# Blind Code Review\n\nLoop %02d\n" % loop
             with open(dest, "w", encoding="utf-8") as fh:
                 fh.write(stub)
 
 
 def reset_review(ws, loop):
-    """Reset 06_review.md from its template (so an old APPROVED can't carry over)."""
-    src = ws.artifact_templates_dir / "06_review.md"
-    dest = ws.artifact("06_review.md")
+    """Reset 03_review.md from its template (so an old APPROVED can't carry over)."""
+    src = ws.artifact_templates_dir / "03_review.md"
+    dest = ws.artifact("03_review.md")
     if src.exists():
         with open(src, "r", encoding="utf-8") as fh:
             text = fh.read()
@@ -1351,11 +1299,10 @@ def validate_artifact(ws, name, loop, bolt=None, require_files=False):
         pristine = pristine_template_text(ws, name, loop)
     if pristine is not None and content == pristine:
         return False, f"artifact unchanged from template: {label}"
-    if require_files:
-        proto = ws.proto_dir(loop)
-        has_file = any(p.is_file() for p in proto.rglob("*")) if proto.exists() else False
-        if not has_file:
-            return False, f"no prototype files under {proto.relative_to(ws.repo_root)}"
+    if name == "BOLT":
+        raw = pristine_template_text(ws, "bolt_template.md", loop)
+        if raw is not None and content == raw:
+            return False, f"artifact is an unsubstituted bolt-template copy: {label}"
     return True, ""
 
 
@@ -1637,7 +1584,7 @@ def check_worker_guard():
 # --------------------------------------------------------------------------- #
 
 # Stages where a worker is dispatched (the stages `run-worker` may serve).
-WORKER_STAGES = {"SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"}
+WORKER_STAGES = {"SPEC", "BUILD", "REVIEW"}
 
 WORKER_RUNNER_SUBAGENT = "subagent"
 WORKER_RUNNER_PLACEHOLDER = "{prompt_file}"
@@ -1689,12 +1636,9 @@ def require_breaker_clear(state, command):
 # --------------------------------------------------------------------------- #
 
 STAGE_OUTPUTS = {
-    "SCAN": ["01_sinais.md"],
-    "PROTOTYPE": ["02_prototype_log.md"],
-    "SPEC": ["03_intent.md", "04_spec.md"],
+    "SPEC": ["01_spec.md"],
     "BUILD": ["bolts/bolt_XX.md"],
-    "PUBLISH": ["07_release.md"],
-    "MEASURE": ["08_medicoes.md", "09_next_loop.md"],
+    "REVIEW": ["03_review.md"],
 }
 
 
@@ -1749,7 +1693,7 @@ def check_baseline_changed(ws, state, stage):
 # Physical blind review (sealing)
 #
 # Blind review used to be instruction-only: the reviewer prompt said "Inspect
-# ONLY the diff and 04_spec.md", and nothing on disk stopped the gate evidence
+# ONLY the diff and 01_spec.md", and nothing on disk stopped the gate evidence
 # or the builder's own bolt report from leaking into the review. On a passing
 # GATE the machine now moves both files into .prumo/.sealed/ (blocked in every
 # mode by the devin_guard hook) and records each move in state["sealed_files"],
@@ -1774,7 +1718,7 @@ def _resolve_rel(ws, rel):
 def review_seal_targets(ws, bolt):
     """The files sealed for blind review, as (original_path, sealed_name)."""
     return [
-        (ws.artifact("05_evidence.md"), "05_evidence.md"),
+        (ws.artifact("02_evidence.md"), "02_evidence.md"),
         (ws.bolt_path(bolt), f"bolt_{bolt:02d}.md"),
     ]
 
@@ -1907,12 +1851,7 @@ AI_APPROVER_RE = re.compile(
 # templates/artifacts.
 SIGNOFF_FIELDS = [
     ("00_seed.md", None, "Approved By"),
-    ("01_sinais.md", "5", "Approved By"),
-    ("02_prototype_log.md", "5", "Approved By"),
-    ("03_intent.md", "6", "Approved By"),
-    ("04_spec.md", "6", "Approved By"),
-    ("07_release.md", "4", "Approved By"),
-    ("09_next_loop.md", "4", "Approved By"),
+    ("01_spec.md", "6", "Approved By"),
     ("bolt_template.md", "6", "Approved By"),
 ]
 
@@ -2061,61 +2000,44 @@ def build_north_star_block(ws):
         return ""
 
 
+
 def dispatch_prompt(stage, state, cfg, ws):
+    """The verbatim worker brief for one of the three v2 worker roles."""
     loop = state["loop"]
     bolt = state["bolt"]
-    round_n = state["proto_round"]
     loop_s = f"loop_{loop:02d}"
     bolt_s = f"bolt_{bolt:02d}"
     parts = [f"DISPATCH_WORKER [{stage}]", ""]
-    # The North Star is injected context for every stage: the first thing the
-    # worker reads. It grants no file access and widens no stage's inputs.
     north_star = build_north_star_block(ws)
     if north_star:
         parts += [north_star, ""]
-    if stage == "SCAN":
-        parts += [
-            "Role: scanner",
-            f"Loop: {loop_s}",
-            "Allowed inputs: .prumo/artifacts/00_seed.md + existing codebase",
-            "Required outputs: .prumo/artifacts/01_sinais.md",
-            "Worker laws: zero recursion; never spawn sub-agents; never run prumo.py next/advance.",
-        ]
-    elif stage == "PROTOTYPE":
-        parts += [
-            "Role: prototyper",
-            f"Loop: {loop_s} | Prototype round: {round_n}",
-            f"Selected scope: {state.get('selected_scope', '')}",
-            "Allowed inputs: 01_sinais.md + human scope choice + human_feedback.md",
-            "Required outputs: .prumo/prototypes/loop_XX/* + 02_prototype_log.md",
-            "Worker laws: write files only inside .prumo/prototypes/loop_XX/; never touch production source.",
-        ]
-        fb = ws.artifact("human_feedback.md")
-        if fb.exists():
-            parts.append("")
-            parts.append("Human feedback (refine/pivot notes):")
-            parts.append(fb.read_text(encoding="utf-8"))
-    elif stage == "SPEC":
+    if stage == "SPEC":
         parts += [
             "Role: specifier",
             f"Loop: {loop_s}",
-            "Allowed inputs: 01_sinais.md + .prumo/prototypes/loop_XX/*",
-            "Required outputs: 03_intent.md + 04_spec.md",
-            "Worker laws: never modify 04_spec.md after human approval; produce both artifacts.",
+            "Allowed inputs: .prumo/artifacts/00_seed.md + the existing repository",
+            "Required outputs: .prumo/artifacts/01_spec.md",
+            "Write the single frozen-candidate build contract using the canonical seven sections. "
+            "Inspect the repository before filling Repo Baseline; replace every template placeholder "
+            "with concrete content or an explicit 'None — <reason>'.",
+            "Worker laws: zero recursion; never spawn sub-agents; never run prumo.py next/advance; "
+            "do not mark the spec approved or frozen.",
         ]
     elif stage == "BUILD":
         parts += [
             "Role: builder",
             f"Loop: {loop_s} | Bolt: {bolt_s} | Attempt: {state['retries'] + 1}",
-            "Allowed inputs: 04_spec.md + locked mockup + last_error.txt (if present) + human_feedback.md (if present)",
-            "Required outputs: production code + tests + bolts/bolt_XX.md",
+            "Allowed inputs: .prumo/artifacts/01_spec.md + last_error.txt (if present) + "
+            "human_feedback.md (if present)",
+            "Required outputs: production code + tests + .prumo/artifacts/bolts/bolt_XX.md",
             f"Copy .prumo/templates/bolt_template.md to .prumo/artifacts/bolts/bolt_{bolt:02d}.md and fill it in.",
-            "Worker laws: keep each Bolt within the files listed in 04_spec.md Section 4; never modify 04_spec.md.",
+            "Worker laws: keep this Bolt within the files listed in 01_spec.md Section 4; "
+            "never modify 01_spec.md or any frozen artifact.",
         ]
         le = ws.artifact("last_error.txt")
         if le.exists():
             parts.append("")
-            parts.append("Last error (fix on this pass):")
+            parts.append("Last error / reviewer findings (fix on this pass):")
             parts.append(le.read_text(encoding="utf-8"))
         fb = ws.artifact("human_feedback.md")
         if fb.exists():
@@ -2129,45 +2051,25 @@ def dispatch_prompt(stage, state, cfg, ws):
             "Role: reviewer",
             f"Loop: {loop_s} | Bolt: {bolt_s}",
             f"Inspect ONLY: {diff_cmd} (committed + uncommitted changes since this bolt started), "
-            "git ls-files --others --exclude-standard, and .prumo/artifacts/04_spec.md",
-            "Required outputs: .prumo/artifacts/06_review.md",
-            "Worker laws: do not read build logs or commit messages; audit the diff strictly against 04_spec.md.",
-            "Line 1 of 06_review.md MUST be 'STATUS: APPROVED' or 'STATUS: BLOCKED'.",
-            # Blind review is physical, not just an instruction: 05_evidence.md
-            # and bolts/bolt_XX.md live in .prumo/.sealed/ for the duration of
-            # this stage. Say so, so a reviewer that goes looking does not
-            # report a missing-file anomaly.
-            "Note: 05_evidence.md and bolts/bolt_XX.md are sealed in .prumo/.sealed/ "
-            "for the duration of this review (they are restored automatically "
-            "afterwards); their absence from artifacts/ is expected, not an anomaly.",
+            "git ls-files --others --exclude-standard, and .prumo/artifacts/01_spec.md",
+            "Required outputs: .prumo/artifacts/03_review.md",
+            "Worker laws: do not read build logs, gate evidence, the bolt report, commit messages, "
+            "or prior session history; audit the diff strictly against 01_spec.md.",
+            "Line 1 of 03_review.md MUST be 'STATUS: APPROVED' or 'STATUS: BLOCKED'.",
+            "Note: 02_evidence.md and bolts/bolt_XX.md are sealed in .prumo/.sealed/ for this "
+            "review and are restored automatically afterwards; their absence is expected.",
         ]
-    elif stage == "PUBLISH":
-        parts += [
-            "Role: publisher",
-            f"Loop: {loop_s}",
-            "Allowed inputs: bolts/bolt_*.md + 05_evidence.md + 06_review.md",
-            "Required outputs: .prumo/artifacts/07_release.md",
-            "Worker laws: never execute deploy/push/merge; only prepare the runbook.",
-        ]
-    elif stage == "MEASURE":
-        parts += [
-            "Role: analyst",
-            f"Loop: {loop_s}",
-            "Allowed inputs: 03_intent.md + real post-deploy data from user",
-            "Required outputs: 08_medicoes.md + 09_next_loop.md",
-            "Worker laws: every metric requires a date and source; write 'NOT MEASURED' for missing data.",
-        ]
-    # Include human_feedback.md in SCAN/SPEC/PUBLISH/MEASURE prompts (rework feedback).
-    if stage in ("SCAN", "SPEC", "PUBLISH", "MEASURE"):
+    else:
+        raise ValueError(f"no worker prompt exists for stage {stage}")
+
+    if stage == "SPEC":
         fb = ws.artifact("human_feedback.md")
         if fb.exists():
             parts.append("")
             parts.append("Human feedback (rework):")
             parts.append(fb.read_text(encoding="utf-8"))
     parts.append(worker_constraints_block(cfg))
-    # Cite the style guide instead of inlining it: every prompt used to carry
-    # ~30 lines of the same text, which buried the actual task.
-    if stage in ("SCAN", "SPEC", "PUBLISH", "MEASURE"):
+    if stage == "SPEC":
         sg = ws.templates_dir / "style_guide.md"
         if sg.exists():
             parts.append(
@@ -2177,17 +2079,12 @@ def dispatch_prompt(stage, state, cfg, ws):
     return "\n".join(parts)
 
 
-# --------------------------------------------------------------------------- #
-# Commands
-# --------------------------------------------------------------------------- #
-
 def cmd_init(ws, args):
     """Create whatever is missing. Never overwrite anything."""
     check_worker_guard()
     ws.workspace.mkdir(parents=True, exist_ok=True)
     ws.artifacts_dir.mkdir(parents=True, exist_ok=True)
     ws.bolts_dir.mkdir(parents=True, exist_ok=True)
-    ws.prototypes_dir.mkdir(parents=True, exist_ok=True)
     ws.history_dir.mkdir(parents=True, exist_ok=True)
     ws.templates_dir.mkdir(parents=True, exist_ok=True)
     ws.artifact_templates_dir.mkdir(parents=True, exist_ok=True)
@@ -2213,8 +2110,6 @@ def cmd_init(ws, args):
     state = load_state(ws)
     if state.get("stage") != "DONE":
         seed_artifacts(ws, state["loop"])
-        # ensure prototype dir for current loop exists
-        ws.proto_dir(state["loop"]).mkdir(parents=True, exist_ok=True)
 
     audit(ws, "INIT")
     print(f"Initialized Prumo workspace at {ws.workspace}")
@@ -2235,7 +2130,6 @@ def cmd_status(ws, args):
         ("Stage", f"{stage_label(stage)} ({stage})" if stage_label(stage) != stage else stage),
         ("Path", path),
         ("Build pass", f"{state['bolt']:02d}"),
-        ("Prototype round", str(state["proto_round"])),
         ("Attempt", f"{state['retries'] + 1} of {cfg.get('max_retries', 0) + 1}"),
         ("Breaker", "TRIPPED" if state["circuit_broken"] else "ok"),
         ("Spec hash", short_hash),
@@ -2399,11 +2293,7 @@ def cmd_doctor(ws, args):
     # 6. templates present
     tpl_dir = ws.templates_dir if hasattr(ws, "templates_dir") else (ws.workspace / "templates")
     artifacts_dir = tpl_dir / "artifacts"
-    required_artifacts = [
-        "00_seed.md", "01_sinais.md", "02_prototype_log.md", "03_intent.md",
-        "04_spec.md", "05_evidence.md", "06_review.md", "07_release.md",
-        "08_medicoes.md", "09_next_loop.md",
-    ]
+    required_artifacts = list(ARTIFACT_FILES)
     missing_artifacts = [a for a in required_artifacts if not (artifacts_dir / a).exists()]
     if missing_artifacts:
         line("FAIL", "templates", f"missing: {', '.join(missing_artifacts)}")
@@ -2443,11 +2333,22 @@ def cmd_doctor(ws, args):
         elif st == "WARN":
             warns.append("audit")
     else:
-        line("PASS", "audit", "no audit log yet")
+        if state is not None and state.get("state_version", 1) > 1:
+            line("FAIL", "audit", "audit log is missing although state has advanced")
+            fails.append("audit")
+        else:
+            line("PASS", "audit", "no audit log yet")
+    if state is not None and ws.audit_path.exists() and ws.audit_path.stat().st_size == 0:
+        if state.get("state_version", 1) > 1:
+            line("FAIL", "audit", "audit log is empty although state has advanced")
+            fails.append("audit")
+        else:
+            line("WARN", "audit", "audit log is empty")
+            warns.append("audit")
 
     # 9. spec_hash matches digest
     if state is not None and state.get("spec_hash"):
-        spec_path = ws.artifact("04_spec.md")
+        spec_path = ws.artifact("01_spec.md")
         if spec_path.exists():
             actual = spec_digest(spec_path)
             if actual == state["spec_hash"]:
@@ -2456,7 +2357,7 @@ def cmd_doctor(ws, args):
                 line("FAIL", "spec_hash", f"digest mismatch: state={state['spec_hash'][:12]} actual={actual[:12]}")
                 fails.append("spec_hash")
         else:
-            line("FAIL", "spec_hash", "04_spec.md not found")
+            line("FAIL", "spec_hash", "01_spec.md not found")
             fails.append("spec_hash")
 
     # 10. approvers are non-AI-looking
@@ -2713,68 +2614,8 @@ def read_field(text, section, label):
     return ""
 
 
-def parse_scan_options(text):
-    """Parse `### Option X: <title>` blocks in 01_sinais.md §4.
-
-    Returns list of dicts: letter, title, problem, effort, unknown."""
-    out = []
-    for m in re.finditer(r"^### (Option [A-Z]):\s*(.+)$", text, flags=re.M):
-        title = m.group(2).strip().strip("`").strip()
-        block_start = m.end()
-        nxt = re.search(r"^### ", text[block_start:], flags=re.M)
-        end = block_start + nxt.start() if nxt else len(text)
-        block = text[block_start:end]
-        problem = re.search(r"^-\s*\*\*Problem Addressed:\*\*\s*(.+)$", block, flags=re.M)
-        effort = re.search(r"^-\s*\*\*Prototype Effort:\*\*\s*`?(\w+)`?", block, flags=re.M)
-        unknown = re.search(r"^-\s*\*\*Primary Unknown to Test in Prototype:\*\*\s*(.+)$", block, flags=re.M)
-        out.append({
-            "letter": m.group(1),
-            "title": title,
-            "problem": problem.group(1).strip() if problem else "",
-            "effort": effort.group(1) if effort else "",
-            "unknown": unknown.group(1).strip() if unknown else "",
-        })
-    return out
-
-
-def parse_variants(text):
-    """Parse `### Variant X:` headings in 02_prototype_log.md §2. Returns list of dicts: label, name."""
-    out = []
-    for m in re.finditer(r"^### (Variant [A-Z])(?:\s*\(Optional\))?:\s*(.+)$", text, flags=re.M):
-        out.append({"label": m.group(1), "name": m.group(2).strip().strip("`").strip()})
-    return out
-
-
-def parse_candidates(text):
-    """Parse `### Candidate X:` blocks in 09_next_loop.md §2.
-
-    Returns list of dicts: label, title, goal, impact, scope, evidence.
-    The substance fields are what the human actually decides on; the
-    question builder renders them as the option description."""
-    out = []
-    for m in re.finditer(r"^### (Candidate [A-Z]):\s*(.+)$", text, flags=re.M):
-        block_start = m.end()
-        nxt = re.search(r"^### ", text[block_start:], flags=re.M)
-        end = block_start + nxt.start() if nxt else len(text)
-        block = text[block_start:end]
-
-        def field(label):
-            r = re.search(rf"^-\s*\*\*{re.escape(label)}:\*\*\s*(.+)$", block, flags=re.M)
-            return r.group(1).strip().strip("`").strip() if r else ""
-
-        out.append({
-            "label": m.group(1),
-            "title": m.group(2).strip().strip("`").strip(),
-            "goal": field("Proposed Goal"),
-            "impact": field("Expected Impact"),
-            "scope": field("Estimated Scope"),
-            "evidence": field("Trigger Evidence (`08_medicoes.md`)"),
-        })
-    return out
-
-
 def count_bolt_headings(text):
-    """Count `### Bolt NN` headings in 04_spec.md §4."""
+    """Count `### Bolt NN` headings in 01_spec.md §4."""
     body = _strip_html_comments(text)
     lines = body.split("\n")
     start, end = _find_section_lines(body, "## 4.")
@@ -2902,12 +2743,9 @@ def _check_question_gate(q, purpose_required=False):
     return violations
 
 
-def compute_question(ws, state, cfg):
-    """Compute the WAIT_HUMAN question payload for the current stage.
 
-    Returns (question_dict, artifacts_list) or (None, artifacts_list).
-    question_dict: {text, options:[{label,recommended,description,command}], notes_flag}
-    plus optional stage-specific keys (phase, missing_fields, missing_core_fields)."""
+def compute_question(ws, state, cfg):
+    """Compute the WAIT_HUMAN question payload for a v2 checkpoint."""
     stage = state["stage"]
     artifacts = []
 
@@ -2915,12 +2753,9 @@ def compute_question(ws, state, cfg):
         artifacts.append(f".prumo/artifacts/{name}")
 
     if stage == "SEED":
-        # The core gates the seed interview. validate_core is deliberately
-        # total (it never raises), so a fresh or malformed install still gets
-        # a clean CORE_INTERVIEW checkpoint rather than a traceback.
         try:
             core_ok, core_errors = validate_core(ws)
-        except Exception as exc:  # defensive: `next` must never traceback here
+        except Exception as exc:
             core_ok = False
             core_errors = [
                 f"core validation could not complete ({type(exc).__name__}: {exc}) — "
@@ -2929,32 +2764,21 @@ def compute_question(ws, state, cfg):
         if not core_ok:
             artifacts.extend([".prumo/core.md", ".prumo/core.json"])
             opts = [
-                _opt(
-                    "Interview me for the core now",
-                    True,
-                    "Phase A: ask what the project is about, what it solves, what "
-                    "survives the stripping test, which references guide it with "
-                    "the why, and which anti-inspirations it refuses.",
-                    None,
-                ),
+                _opt("Interview me for the core now", True,
+                     "Phase A: define what the project is, what it solves, what survives "
+                     "the stripping test, and which references guide it with the why.", None),
                 _opt("Not yet", False, "Leave the project core undefined for now.", None),
             ]
             opts.sort(key=lambda o: not o["recommended"])
-            q = {
+            return {
                 "phase": "CORE_INTERVIEW",
                 "missing_core_fields": core_errors,
-                "text": (
-                    "Define the project core first: what are you building, what does it solve, "
-                    "what survives the stripping test, and which references guide it (with the why)?"
-                ),
-                "purpose": (
-                    "the core is the innermost ring: every loop, worker and question "
-                    "serves it, and the seed is refused until it exists"
-                ),
+                "text": "Define the project core first: what are you building, what does it solve, "
+                        "what survives the stripping test, and which references guide it (with the why)?",
+                "purpose": "the core is the innermost ring: every loop, worker and question serves it",
                 "options": opts,
                 "notes_flag": "",
-            }
-            return q, artifacts
+            }, artifacts
 
         art("00_seed.md")
         missing = []
@@ -2962,266 +2786,93 @@ def compute_question(ws, state, cfg):
         if path.exists():
             missing = seed_missing_fields(path.read_text(encoding="utf-8"))
         ready = not missing
-        goal = _seed_scalar(
-            _north_star_seed_text(ws), "2", "Core Problem / Goal"
-        )
-        text = (
-            f"run {state['loop']:02d} exists to: {goal}. Is the seed ready to scan?"
-            if goal else "Is 00_seed.md filled in and ready to scan?"
-        )
+        goal = _seed_scalar(_north_star_seed_text(ws), "2", "Core Problem / Goal")
+        text = (f"run {state['loop']:02d} exists to: {goal}. Is the seed ready to specify?"
+                if goal else "Is 00_seed.md filled in and ready to specify?")
         opts = [
-            _opt("00_seed.md is ready", ready, "Start the Scan stage.",
+            _opt("00_seed.md is ready", ready, "Start the Spec stage.",
                  _cmd_str("seed --approved-by {approver}")),
             _opt("Not yet", not ready, "Keep filling in 00_seed.md.", None),
         ]
         opts.sort(key=lambda o: not o["recommended"])
-        q = {
+        return {
             "phase": "SEED_INTERVIEW",
             "text": text,
             "purpose": _question_purpose(ws, state),
             "options": opts,
             "notes_flag": "",
             "missing_fields": missing,
-        }
-        return q, artifacts
-
-    if stage == "CHOOSE_SCOPE":
-        art("01_sinais.md")
-        path = ws.artifact("01_sinais.md")
-        scan_text = path.read_text(encoding="utf-8") if path.exists() else ""
-        scan_opts = parse_scan_options(scan_text) if scan_text else []
-        rec_letter = read_field(scan_text, "4", "Recommended Option") if scan_text else ""
-        rec_letter = re.sub(r"^Option\s+", "", rec_letter).strip()
-        letters = [o["letter"].split()[-1] for o in scan_opts]
-        if rec_letter not in letters:
-            rec_letter = letters[0] if letters else ""
-        if not scan_opts:
-            # A question with only one answer is already responded: with no
-            # parseable scope options the only lawful transition is rework,
-            # so this is a defect report, not a choice.
-            q = {
-                "text": f"run {state['loop']:02d} has no scope to choose: "
-                        "01_sinais.md carries no parseable options (Section 4).",
-                "defect": "01_sinais.md Section 4 has no parseable scope options",
-                "purpose": _question_purpose(ws, state),
-                "options": [
-                    _opt("Rework the scan", True,
-                         "Send the scan back to the scanner with what is missing.",
-                         _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
-                ],
-                "notes_flag": "--feedback",
-            }
-            return q, artifacts
-        goal = _seed_scalar(_north_star_seed_text(ws), "2", "Core Problem / Goal")
-        text = (
-            f"run {state['loop']:02d} cuts toward: {goal}. Which scope serves it?"
-            if goal else f"Which scope should run {state['loop']:02d} prototype?"
-        )
-        # Recommended option first, so a recommendation beyond the first
-        # three candidates is never silently dropped.
-        order = ([rec_letter] if rec_letter else []) + [
-            l for l in letters if l != rec_letter
-        ]
-        opts = []
-        for letter in order[:3]:
-            o = next(c for c in scan_opts if c["letter"].split()[-1] == letter)
-            bits = []
-            if o["problem"]:
-                bits.append(o["problem"])
-            if o["effort"]:
-                bits.append(f"Effort {o['effort']}")
-            if o["unknown"]:
-                bits.append(f"unknown: {o['unknown']}")
-            opts.append(_opt(f"{o['letter']}: {o['title']}", letter == rec_letter,
-                             "; ".join(bits),
-                             _cmd_str(f"choose --option {letter} --approved-by {{approver}}")))
-        opts.append(_opt("None — rework the scan", False,
-                         "Send the scan back with feedback.",
-                         _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")))
-        opts.sort(key=lambda o: not o["recommended"])
-        q = {"text": text,
-             "purpose": _question_purpose(ws, state),
-             "options": opts, "notes_flag": "--notes"}
-        return q, artifacts
-
-    if stage == "PROTO_CHECK":
-        art("02_prototype_log.md")
-        path = ws.artifact("02_prototype_log.md")
-        proto_text = path.read_text(encoding="utf-8") if path.exists() else ""
-        variants = parse_variants(proto_text) if proto_text else []
-        unknown = read_field(proto_text, "1", "Primary Unknown Being Tested") if proto_text else ""
-        rec_var = read_field(proto_text, "2", "Recommended Variant") if proto_text else ""
-        rec_var = re.sub(r"^Variant\s+", "", rec_var).strip()
-        opts = []
-        if variants:
-            first = variants[0]
-            letter = rec_var if rec_var in [v["label"].split()[-1] for v in variants] else first["label"].split()[-1]
-            vname = f"Variant {letter}"
-            opts.append(_opt(f"Lock {vname}", True, "Lock the winning variant and write the spec.",
-                             _cmd_str(f"proto --action lock --variant \"{vname}\" --approved-by {{approver}}")))
-        opts.append(_opt("Refine the prototype", not variants, "Iterate on the current variant.",
-                         _cmd_str("proto --action refine --notes \"{feedback}\" --approved-by {approver}")))
-        opts.append(_opt("Pivot", False, "Archive the sandbox and try a different direction.",
-                         _cmd_str("proto --action pivot --notes \"{feedback}\" --approved-by {approver}")))
-        text = (
-            f"The prototype set out to answer: {unknown}. What is the verdict?"
-            if unknown else "What is the prototype decision?"
-        )
-        q = {"text": text,
-             "purpose": _question_purpose(ws, state),
-             "options": opts, "notes_flag": "--notes"}
-        return q, artifacts
+        }, artifacts
 
     if stage == "SPEC_APPROVAL":
-        art("03_intent.md")
-        art("04_spec.md")
-        intent_path = ws.artifact("03_intent.md")
-        intent = (
-            _section_first_line(intent_path.read_text(encoding="utf-8"), "1")
-            if intent_path.exists() else ""
-        )
-        text = (
-            f"Approving freezes the build contract for: {intent}. Approve the spec?"
-            if intent else "Approve the spec?"
-        )
-        q = {"text": text,
-             "purpose": _question_purpose(ws, state),
-             "options": [
-                 _opt("Approve and freeze the spec", True, "Start the build (build pass 01).",
-                      _cmd_str("approve-spec --approved-by {approver}")),
-                 _opt("Send back for rework", False, "Return to the specifier with feedback.",
-                      _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
-             ],
-             "notes_flag": "--notes"}
-        return q, artifacts
+        art("01_spec.md")
+        spec_path = ws.artifact("01_spec.md")
+        objective = ""
+        if spec_path.exists():
+            objective = read_field(spec_path.read_text(encoding="utf-8"), "1", "Objective")
+        text = (f"Approving freezes the build contract for: {objective}. Approve the spec?"
+                if objective else "Approve the spec?")
+        return {"text": text,
+                "purpose": _question_purpose(ws, state),
+                "options": [
+                    _opt("Approve and freeze the spec", True, "Start the build (build pass 01).",
+                         _cmd_str("approve-spec --approved-by {approver}")),
+                    _opt("Send back for rework", False, "Return to the specifier with feedback.",
+                         _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
+                ],
+                "notes_flag": "--notes"}, artifacts
 
-    if stage == "BOLT_CHECK":
-        art("05_evidence.md")
-        art("06_review.md")
+    if stage == "CHECK":
+        art("02_evidence.md")
+        art("03_review.md")
         planned = 0
-        path = ws.artifact("04_spec.md")
-        if path.exists():
-            planned = count_bolt_headings(path.read_text(encoding="utf-8"))
+        spec_path = ws.artifact("01_spec.md")
+        if spec_path.exists():
+            planned = count_bolt_headings(spec_path.read_text(encoding="utf-8"))
         more = state["bolt"] < planned if planned else False
         if more:
             remaining = planned - state["bolt"]
             text = (f"Build pass {state['bolt']:02d} passed gate and review; "
-                    f"{remaining} build pass(es) remain in the plan. What next?")
+                    f"{remaining} planned build pass(es) remain. What next?")
+            opts = [
+                _opt("Next build pass", True, f"Move to planned build pass {state['bolt'] + 1:02d}.",
+                     _cmd_str("next-bolt --approved-by {approver}")),
+                _opt("Steer with feedback", False, "Send the same build pass back with steering notes.",
+                     _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
+                _opt("Amend the spec", False,
+                     "Correct the frozen contract before the next build pass commits to it.",
+                     _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
+            ]
         else:
             text = (f"Build pass {state['bolt']:02d} passed gate and review; "
-                    "the build can be finished. What next?")
-        opts = [
-            _opt("Next build pass", more, f"Move to build pass {state['bolt'] + 1:02d}.",
-                 _cmd_str("next-bolt --approved-by {approver}")),
-            _opt("Finish the build", not more, "Close production engineering and publish.",
-                 _cmd_str("finish-build --approved-by {approver}")),
-            _opt("Steer with feedback", False, "Send the same build pass back with steering notes.",
-                 _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
-            _opt("Amend the spec", False,
-                 "Correct the frozen contract (an interface change, a missing helper file) "
-                 "before the next build pass commits to it. Re-freezes the spec; the amendment "
-                 "record is stamped into it and audited.",
-                 _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
-        ]
+                    "the planned build contract is complete. Close the run?")
+            opts = [
+                _opt("Close and start the next run", True,
+                     "Archive this run and reseed the next loop.",
+                     _cmd_str("close-loop --next --approved-by {approver}")),
+                _opt("Close and stop", False, "Archive this run and finish at DONE.",
+                     _cmd_str("close-loop --approved-by {approver}")),
+                _opt("Steer with feedback", False, "Send the same build pass back with steering notes.",
+                     _cmd_str("steer --feedback \"{feedback}\" --approved-by {approver}")),
+            ]
         opts.sort(key=lambda o: not o["recommended"])
-        q = {"text": text,
-             "purpose": _question_purpose(ws, state),
-             "options": opts,
-             "notes_flag": "--feedback"}
-        return q, artifacts
+        return {"text": text,
+                "purpose": _question_purpose(ws, state),
+                "options": opts,
+                "notes_flag": "--feedback"}, artifacts
 
     if stage == "BUILD":
-        # BUILD is a worker stage, not a checkpoint: the amend option is
-        # offered on the *dispatched* build's own step instead (see
-        # build_next_json), where a stale contract surfaces as a deadlocked
-        # bolt. It is never the recommended option.
-        art("04_spec.md")
-        q = {"text": f"Build pass {state['bolt']:02d} is being built. If the frozen contract itself "
-                     "is wrong, amend it before the pass continues.",
-             "options": [
-                 _opt("Amend the spec", False,
-                      "Only when the build pass proved the contract wrong (a missing helper file, "
-                      "an interface that cannot work). Edit 04_spec.md first; this re-freezes "
-                      "it, audits the reason, and sends the pass back to the builder.",
-                      _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
-             ],
-             "notes_flag": "--feedback"}
-        return q, artifacts
-
-    if stage == "DEPLOY_CONFIRM":
-        art("07_release.md")
-        outcome = _seed_scalar(_north_star_seed_text(ws), "7", "Observable Outcome")
-        text = (
-            f"Confirming unlocks measuring against the run's outcome: {outcome}. "
-            "Did the deploy happen?"
-            if outcome else "Confirm the deploy happened?"
-        )
-        q = {"text": text,
-             "purpose": _question_purpose(ws, state),
-             "options": [
-                 _opt("Deploy confirmed", True, "Move to the Measure stage.",
-                      _cmd_str("confirm-deploy --tag \"{tag}\" --url \"{url}\" --approved-by {approver}")),
-                 _opt("Send back for rework", False, "Return to the publisher with feedback.",
-                      _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
-             ],
-             "notes_flag": "--notes"}
-        return q, artifacts
-
-    if stage == "CLOSE_LOOP":
-        art("09_next_loop.md")
-        path = ws.artifact("09_next_loop.md")
-        loop_text = path.read_text(encoding="utf-8") if path.exists() else ""
-        cands = parse_candidates(loop_text) if loop_text else []
-        rec_reason = read_field(loop_text, "2", "Recommendation Reason") if loop_text else ""
-        rec_cand = read_field(loop_text, "2", "Recommended Candidate") if loop_text else ""
-        rec_cand = re.sub(r"^Candidate\s+", "", rec_cand).strip()
-        if not cands:
-            # No parseable candidates: the analyst's closure report is
-            # defective, but the fork is still real — send it back, or
-            # accept a candidate-less closure knowingly.
-            q = {"text": f"Close run {state['loop']:02d}: the analyst carried no "
-                         "candidates for the next run (09_next_loop.md Section 2).",
-                 "purpose": _question_purpose(ws, state),
-                 "options": [
-                     _opt("Rework the analyst", True,
-                          "Send the closure report back so the next-run candidates exist.",
-                          _cmd_str("rework --feedback \"{feedback}\" --approved-by {approver}")),
-                     _opt("Archive and stop anyway", False,
-                          "Close the harness without next-run candidates, knowingly.",
-                          _cmd_str("close-loop --approved-by {approver}")),
-                 ],
-                 "notes_flag": "--feedback"}
-            return q, artifacts
-        letters = [c["label"].split()[-1] for c in cands]
-        order = []
-        if rec_cand in letters:
-            order.append(rec_cand)
-        order += [l for l in letters if l != rec_cand]
-        opts = []
-        for letter in order[:3]:
-            c = next((c for c in cands if c["label"].split()[-1] == letter), None)
-            if not c:
-                continue
-            bits = []
-            if c["goal"]:
-                bits.append(c["goal"])
-            if c["impact"]:
-                bits.append(f"Impact: {c['impact']}")
-            if c["scope"]:
-                bits.append(c["scope"])
-            desc = " · ".join(bits)
-            if letter == order[0] and rec_reason:
-                desc = f"Analyst recommends: {rec_reason} — {desc}" if desc else rec_reason
-            opts.append(_opt(f"Start the next run with Candidate {letter}: {c['title']}",
-                             letter == order[0], desc[:200],
-                             _cmd_str(f"close-loop --next --candidate \"Candidate {letter}\" --approved-by {{approver}}")))
-        opts.append(_opt("Archive and stop", False, "Close the harness without a next run.",
-                         _cmd_str("close-loop --approved-by {approver}")))
-        opts.sort(key=lambda o: not o["recommended"])
-        q = {"text": f"Close run {state['loop']:02d}: archive and continue?",
-             "purpose": _question_purpose(ws, state),
-             "options": opts, "notes_flag": "--notes"}
-        return q, artifacts
+        art("01_spec.md")
+        return {"text": f"Build pass {state['bolt']:02d} is being built. If the frozen contract itself "
+                        "is wrong, amend it before the pass continues.",
+                "purpose": _question_purpose(ws, state),
+                "options": [
+                    _opt("Amend the spec", False,
+                         "Only when the build pass proved the contract wrong. Edit 01_spec.md first; "
+                         "this re-freezes it, audits the reason, and sends the pass back to the builder.",
+                         _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
+                ],
+                "notes_flag": "--feedback"}, artifacts
 
     return None, artifacts
 
@@ -3251,7 +2902,6 @@ def _payload_context(ws, state, cfg):
         "stage_index": stage_index,
         "stage_total": len(STAGE_ORDER),
         "bolt": state.get("bolt"),
-        "proto_round": state.get("proto_round"),
         "retries": state.get("retries"),
         "max_retries": cfg.get("max_retries"),
         "circuit_broken": bool(state.get("circuit_broken")),
@@ -3279,6 +2929,7 @@ def _breaker_question(ws, state):
     }
 
 
+
 def build_next_json(ws, state, cfg, text_msg):
     """Build the JSON payload for `next --json` mirroring cmd_next's branching."""
     stage = state["stage"]
@@ -3295,8 +2946,7 @@ def build_next_json(ws, state, cfg, text_msg):
         out["question"] = _breaker_question(ws, state)
         return out
 
-    if stage in ("SEED", "CHOOSE_SCOPE", "PROTO_CHECK", "SPEC_APPROVAL",
-                 "BOLT_CHECK", "DEPLOY_CONFIRM", "CLOSE_LOOP"):
+    if stage in WAIT_HUMAN_STAGES:
         q, artifacts = compute_question(ws, state, cfg)
         out["directive"] = "WAIT_HUMAN"
         out["artifacts"] = artifacts
@@ -3308,7 +2958,27 @@ def build_next_json(ws, state, cfg, text_msg):
         blank_plugins = _unconfigured_plugins(cfg)
         if not cfg["gates"] or blank_gates or blank_plugins:
             out["directive"] = "WAIT_HUMAN"
-            out["question"] = None
+            problems = []
+            if not cfg["gates"]:
+                problems.append("the gates list is empty")
+            if blank_gates:
+                problems.append("missing gate command(s): " + ", ".join(blank_gates))
+            if blank_plugins:
+                problems.append("missing enabled-plugin command(s): " + ", ".join(blank_plugins))
+            out["question"] = {
+                "text": "The deterministic gate cannot run until .prumo/config.json is configured: "
+                        + "; ".join(problems) + ".",
+                "purpose": "blank gates must never pass silently or consume a retry",
+                "options": [
+                    _opt("Configure the missing commands now", True,
+                         "Edit .prumo/config.json with real lint/test/build commands, then run gate.", None),
+                    _opt("Leave the run paused", False,
+                         "Do nothing until the gate configuration is decided.", None),
+                ],
+                "notes_flag": "",
+                "unconfigured_gates": blank_gates,
+                "unconfigured_plugins": blank_plugins,
+            }
             out["unconfigured_gates"] = blank_gates
             out["unconfigured_plugins"] = blank_plugins
             return out
@@ -3320,15 +2990,9 @@ def build_next_json(ws, state, cfg, text_msg):
         out["directive"] = "DONE"
         return out
 
-    if stage in ("SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"):
-        role = {"SCAN": "scanner", "PROTOTYPE": "prototyper", "SPEC": "specifier",
-                "BUILD": "builder", "REVIEW": "reviewer", "PUBLISH": "publisher",
-                "MEASURE": "analyst"}[stage]
+    if stage in ROLE_OUTPUTS:
+        role = ROLE_OUTPUTS[stage][0]
         if worker_runner_configured(cfg):
-            # Headless runner configured: the same verbatim prompt is handed to
-            # a child process by run-worker instead of to a sub-session. The
-            # default ("subagent") never reaches this branch, so the payload of
-            # an unconfigured workspace is unchanged.
             out["directive"] = "RUN_LOCAL"
             out["command"] = f"{py_launcher()} .prumo/prumo.py run-worker"
             out["role"] = role
@@ -3338,22 +3002,7 @@ def build_next_json(ws, state, cfg, text_msg):
         out["role"] = role
         out["subagent_profile"] = f"prumo-{role}"
         out["prompt"] = dispatch_prompt(stage, state, cfg, ws)
-        # `question` belongs to WAIT_HUMAN (it is the thing the human answers).
-        # A dispatch is not a question: the orchestrator's job here is to spawn
-        # the worker, and a compliant one never looks at anything else. What a
-        # dispatch may offer instead of dispatching goes in `options` — the
-        # same option objects WAIT_HUMAN carries, meaning "you may do one of
-        # these *instead* of dispatching".
-        #
-        # Contract: `options` is omitted entirely when there is nothing to
-        # offer. The key is present only when at least one option exists, so a
-        # dispatch with no escape hatch is byte-for-byte the pre-feature
-        # payload (test_run_worker pins that shape).
         if stage == "BUILD":
-            # The escape hatch, offered where a real build discovers it needs
-            # one. Never recommended — the recommended action at BUILD is to
-            # dispatch the builder — but present so a bolt whose contract is
-            # provably wrong does not deadlock the orchestrator.
             q, artifacts = compute_question(ws, state, cfg)
             out["artifacts"] = artifacts
             opts = list((q or {}).get("options") or [])
@@ -3365,10 +3014,7 @@ def build_next_json(ws, state, cfg, text_msg):
     return out
 
 
-WAIT_HUMAN_STAGES = {
-    "SEED", "CHOOSE_SCOPE", "PROTO_CHECK", "SPEC_APPROVAL",
-    "BOLT_CHECK", "DEPLOY_CONFIRM", "CLOSE_LOOP",
-}
+WAIT_HUMAN_STAGES = {"SEED", "SPEC_APPROVAL", "CHECK"}
 
 
 def _resolve_placeholders(cmd):
@@ -3506,10 +3152,20 @@ def _next_text(ws, state, cfg):
 
     if state.get("circuit_broken"):
         le = ws.artifact("last_error.txt")
-        msg = f"{directive_display('CIRCUIT_BREAKER')}: consecutive failure limit reached."
+        lines = [f"{directive_display('CIRCUIT_BREAKER')}: consecutive failure limit reached."]
         if le.exists():
-            msg += f" See {le.relative_to(ws.repo_root)}."
-        return msg
+            lines.append(f"See {le.relative_to(ws.repo_root)}.")
+        q = _breaker_question(ws, state)
+        lines.append("Intervention options:")
+        for i, opt in enumerate(q.get("options") or [], 1):
+            label = opt.get("label", "")
+            if opt.get("recommended"):
+                label += " (recommended)"
+            lines.append(f"  {i}. {label} — {opt.get('description', '')}")
+            cmd = _resolve_placeholders(opt.get("command"))
+            if cmd:
+                lines.append(f"     run: {cmd}")
+        return "\n".join(lines)
 
     if stage == "SEED":
         # The core gates the seed. Text mode used to say "fill the seed and
@@ -3570,7 +3226,6 @@ def cmd_next(ws, args):
     check_worker_guard()
     state = load_state(ws)
     cfg = load_config(ws)
-    text = _next_text(ws, state, cfg)
     if getattr(args, "json", False):
         # `message` is a one-line summary; `prompt` carries the verbatim worker
         # brief. Sending the human brief to an orchestrator would only confuse it.
@@ -3582,7 +3237,7 @@ def cmd_next(ws, args):
         print(json.dumps(payload, indent=2))
         return
     mark_polled(ws, state)
-    print(text)
+    print(_next_text(ws, state, cfg))
 
 
 def _chained_summary(ws, state, cfg):
@@ -3640,6 +3295,7 @@ def emit_chained(ws, state, cfg, text_msg):
             return
 
 
+
 def cmd_seed(ws, args):
     check_worker_guard()
     state = load_state(ws)
@@ -3647,194 +3303,34 @@ def cmd_seed(ws, args):
     require_stage(state, {"SEED"}, "seed")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
-    # The project core is load-bearing: it must exist and validate before the
-    # per-loop seed artifact is even examined.
     core_ok, core_errors = validate_core(ws)
     if not core_ok:
         die(
-            "seed: the project core is missing or invalid — the core interview comes first:\n  "
+            "seed: the project core is missing or invalid; complete the core interview first:\n  "
             + "\n  ".join(core_errors),
             EXIT_FAIL,
         )
     ok, msg = validate_artifact(ws, "00_seed.md", state["loop"])
     if not ok:
         die(msg, EXIT_FAIL)
-    # C4: required-fields check
     seed_path = ws.artifact("00_seed.md")
-    seed_text = seed_path.read_text(encoding="utf-8")
-    missing = seed_missing_fields(seed_text)
+    text = seed_path.read_text(encoding="utf-8")
+    missing = seed_missing_fields(text)
     if missing:
         die("seed: required fields are empty or missing:\n  " + "\n  ".join(missing), EXIT_FAIL)
-    # record approver in 00_seed header + set Status to READY
-    text = seed_text
+    ts = now_iso()
     text = set_field(text, None, "Status", "`READY`")
     text = set_field(text, None, "Approved By", f"`{approver}`")
-    with open(seed_path, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    enter_stage(ws, state, "SCAN")
-    save_state(ws, state)
-    audit(ws, "TRANSITION", event="seed", to="SCAN", approved_by=approver)
-    print(_trans_str("SEED", "SCAN"))
-    emit_chained(ws, state, cfg, _trans_str("SEED", "SCAN"))
-
-
-def cmd_choose(ws, args):
-    check_worker_guard()
-    state = load_state(ws)
-    require_fresh_poll(ws, state)
-    require_stage(state, {"CHOOSE_SCOPE"}, "choose")
-    cfg = load_config(ws)
-    approver = require_approver(ws, args, cfg)
-    option = args.option.strip()
-    m = re.fullmatch(r"(?:Option\s+)?([A-Z])", option, re.I)
-    if not m:
-        # Never echo the raw value: it is user input and may contain shell
-        # metacharacters that a copy-pasted error message would re-execute.
-        die("choose: --option must be a single letter like 'A' or 'Option A'.", EXIT_FAIL)
-    letter = m.group(1).upper()
-    opt_heading = f"### Option {letter}:"
-    sinais_path = ws.artifact("01_sinais.md")
-    if not sinais_path.exists():
-        die("01_sinais.md not found", EXIT_FAIL)
-    with open(sinais_path, "r", encoding="utf-8") as fh:
-        sinais = fh.read()
-    found = re.findall(r"^### (Option [A-Z]):", sinais, flags=re.M)
-    if opt_heading not in sinais:
-        die(f"choose: '{opt_heading}' not found in 01_sinais.md. Found options: {', '.join(found) or 'none'}", EXIT_FAIL)
-    discarded = [o for o in found if o != f"Option {letter}"]
-    ts = now_iso()
-    sinais = set_field(sinais, "5", "Selected Option", f"`Option {letter}`")
-    sinais = set_field(sinais, "5", "Discarded Options (Out of Scope for This Loop)", ", ".join(f"`{d}`" for d in discarded) if discarded else "`None`")
-    sinais = set_field(sinais, "5", "Human Steering Notes", args.notes or "")
-    sinais = set_field(sinais, "5", "Approved By", f"`{approver}`")
-    sinais = set_field(sinais, "5", "Approved At", f"`{ts}`")
-    with open(sinais_path, "w", encoding="utf-8") as fh:
-        fh.write(sinais)
-    state["selected_scope"] = f"Option {letter}"
-    ws.proto_dir(state["loop"]).mkdir(parents=True, exist_ok=True)
+    text = set_field(text, None, "Approved At", f"`{ts}`")
+    seed_path.write_text(text, encoding="utf-8")
     fb = ws.artifact("human_feedback.md")
     if fb.exists():
         fb.unlink()
-    enter_stage(ws, state, "PROTOTYPE")
+    enter_stage(ws, state, "SPEC")
     save_state(ws, state)
-    audit(ws, "TRANSITION", event="choose", option=letter, to="PROTOTYPE", approved_by=approver)
-    print(_trans_str("CHOOSE_SCOPE", "PROTOTYPE", f"Option {letter}"))
-    emit_chained(ws, state, cfg, _trans_str("CHOOSE_SCOPE", "PROTOTYPE", f"Option {letter}"))
-
-
-def _append_proto_row(text, section, round_n, trigger, notes, ts):
-    """Append a row to the Section 3 table of 02_prototype_log.md."""
-    lines = text.split("\n")
-    # find section 3
-    prefix = f"## {section}."
-    start = None
-    for idx, ln in enumerate(lines):
-        if ln.startswith(prefix):
-            start = idx + 1
-            break
-    if start is None:
-        warn(f"append_proto_row: section {section} not found")
-        return text
-    end = len(lines)
-    for idx in range(start, len(lines)):
-        if lines[idx].startswith("## "):
-            end = idx
-            break
-    # find last row that starts with '|'
-    last_row = None
-    for idx in range(end - 1, start - 1, -1):
-        if lines[idx].lstrip().startswith("|"):
-            last_row = idx
-            break
-    if last_row is None:
-        warn("append_proto_row: no table rows found in section 3")
-        return text
-    safe_notes = notes.replace("|", "\\|").replace("\n", " ")
-    row = f"| `{round_n}` | `{trigger}` | {safe_notes} | `Pending prototyper` | `{ts}` |"
-    lines.insert(last_row + 1, row)
-    return "\n".join(lines)
-
-
-def cmd_proto(ws, args):
-    check_worker_guard()
-    state = load_state(ws)
-    require_fresh_poll(ws, state)
-    require_stage(state, {"PROTO_CHECK"}, "proto")
-    cfg = load_config(ws)
-    approver = require_approver(ws, args, cfg)
-    action = args.action
-    if action not in ("refine", "pivot", "lock"):
-        die(f"proto: --action must be refine|pivot|lock, got '{action}'", EXIT_FAIL)
-
-    log_path = ws.artifact("02_prototype_log.md")
-    if not log_path.exists():
-        die("02_prototype_log.md not found", EXIT_FAIL)
-    with open(log_path, "r", encoding="utf-8") as fh:
-        text = fh.read()
-
-    ts = now_iso()
-    notes = args.notes or ""
-    loop = state["loop"]
-    proto = ws.proto_dir(loop)
-
-    if action == "refine":
-        state["proto_round"] += 1
-        round_n = state["proto_round"]
-        with open(ws.artifact("human_feedback.md"), "w", encoding="utf-8") as fh:
-            fh.write(f"REFINE (round {round_n}): {notes}\n")
-        text = _append_proto_row(text, "3", round_n, "REFINE", notes, ts)
-        text = set_field(text, None, "Prototype Status", "`IN_PROGRESS`")
-        text = set_field(text, None, "Current Round", f"`{round_n}`")
-        with open(log_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        enter_stage(ws, state, "PROTOTYPE")
-        save_state(ws, state)
-        audit(ws, "TRANSITION", event="proto-refine", round=round_n, to="PROTOTYPE", approved_by=approver)
-        print(_trans_str("PROTO_CHECK", "PROTOTYPE", f"round {round_n}"))
-        emit_chained(ws, state, cfg, _trans_str("PROTO_CHECK", "PROTOTYPE", f"round {round_n}"))
-
-    elif action == "pivot":
-        round_n = state["proto_round"]
-        pivot_dest = ws.prototypes_dir / "_pivots" / f"loop_{loop:02d}_round_{round_n:02d}"
-        pivot_dest.mkdir(parents=True, exist_ok=True)
-        if proto.exists():
-            for item in proto.iterdir():
-                shutil.move(str(item), str(pivot_dest / item.name))
-        else:
-            proto.mkdir(parents=True, exist_ok=True)
-        state["proto_round"] += 1
-        round_n = state["proto_round"]
-        with open(ws.artifact("human_feedback.md"), "w", encoding="utf-8") as fh:
-            fh.write(f"PIVOT (round {round_n}): {notes}\n")
-        text = _append_proto_row(text, "3", round_n, "PIVOT", notes, ts)
-        text = set_field(text, None, "Prototype Status", "`PIVOTED`")
-        text = set_field(text, None, "Current Round", f"`{round_n}`")
-        with open(log_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        enter_stage(ws, state, "PROTOTYPE")
-        save_state(ws, state)
-        audit(ws, "TRANSITION", event="proto-pivot", round=round_n, to="PROTOTYPE",
-              archive=str(pivot_dest.relative_to(ws.repo_root)), approved_by=approver)
-        print(_trans_str("PROTO_CHECK", "PROTOTYPE", f"pivot, round {round_n}"))
-        emit_chained(ws, state, cfg, _trans_str("PROTO_CHECK", "PROTOTYPE", f"pivot, round {round_n}"))
-
-    else:  # lock
-        text = set_field(text, "5", "Decision", "`LOCKED`")
-        text = set_field(text, "5", "Winning Variant", f"`{args.variant or 'NOT PROVIDED'}`")
-        text = set_field(text, "5", "Human Steering Notes", notes or "`NOT PROVIDED`")
-        text = set_field(text, "5", "Approved By", f"`{approver}`")
-        text = set_field(text, "5", "Locked At", f"`{ts}`")
-        text = set_field(text, None, "Prototype Status", "`LOCKED`")
-        with open(log_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        fb = ws.artifact("human_feedback.md")
-        if fb.exists():
-            fb.unlink()
-        enter_stage(ws, state, "SPEC")
-        save_state(ws, state)
-        audit(ws, "TRANSITION", event="proto-lock", to="SPEC", approved_by=approver)
-        print(_trans_str("PROTO_CHECK", "SPEC"))
-        emit_chained(ws, state, cfg, _trans_str("PROTO_CHECK", "SPEC"))
+    audit(ws, "TRANSITION", event="seed", to="SPEC", approved_by=approver)
+    print(_trans_str("SEED", "SPEC"))
+    emit_chained(ws, state, cfg, _trans_str("SEED", "SPEC"))
 
 
 def cmd_approve_spec(ws, args):
@@ -3844,51 +3340,37 @@ def cmd_approve_spec(ws, args):
     require_stage(state, {"SPEC_APPROVAL"}, "approve-spec")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
-    ts = now_iso()
-    notes = args.notes or ""
-
-    spec_path = ws.artifact("04_spec.md")
+    spec_path = ws.artifact("01_spec.md")
     if not spec_path.exists():
-        die("04_spec.md not found", EXIT_FAIL)
-    with open(spec_path, "r", encoding="utf-8") as fh:
-        spec = fh.read()
+        die("01_spec.md not found", EXIT_FAIL)
+    spec = spec_path.read_text(encoding="utf-8")
+    spec_errors = lint_spec(spec) + lint_spec_open_questions(spec)[0]
+    if spec_errors:
+        die("approve-spec: spec validation failed:\n  " + "\n  ".join(spec_errors), EXIT_FAIL)
+    ts = now_iso()
+    notes = args.notes or "`NOT PROVIDED`"
     spec = set_field(spec, None, "Contract Status", "`FROZEN`")
     spec = set_field(spec, "6", "Decision", "`FROZEN`")
     spec = set_field(spec, "6", "Human Notes", notes)
     spec = set_field(spec, "6", "Approved By", f"`{approver}`")
     spec = set_field(spec, "6", "Frozen At", f"`{ts}`")
-    with open(spec_path, "w", encoding="utf-8") as fh:
-        fh.write(spec)
-
-    intent_path = ws.artifact("03_intent.md")
-    if intent_path.exists():
-        with open(intent_path, "r", encoding="utf-8") as fh:
-            intent = fh.read()
-        intent = set_field(intent, None, "Approval Status", "`APPROVED`")
-        intent = set_field(intent, "6", "Decision", "`APPROVED`")
-        intent = set_field(intent, "6", "Human Notes", notes)
-        intent = set_field(intent, "6", "Approved By", f"`{approver}`")
-        intent = set_field(intent, "6", "Approved At", f"`{ts}`")
-        with open(intent_path, "w", encoding="utf-8") as fh:
-            fh.write(intent)
-
+    spec_path.write_text(spec, encoding="utf-8")
     digest = spec_digest(spec_path)
     write_spec_digests(spec_path, digest)
     verify_digest = spec_digest(spec_path)
     if verify_digest != digest:
         die("approve-spec: spec digest verification failed (digest changed after writing).", EXIT_TAMPER)
-
-    # B2: set bolt_base to git HEAD (refuse if scope_check requires git and it's missing)
     bolt_base = _git_head(ws)
     if cfg.get("scope_check", False) and not bolt_base:
         die(
-            'scope_check requires a git repository with at least one commit; '
-            'commit the current state first (or set "scope_check": false)',
-            EXIT_FAIL,
+            'approve-spec: scope_check is enabled but this is not a git repo with a commit; '
+            'create the initial commit or set "scope_check": false',
+            EXIT_NOT_RUN,
         )
     state["spec_hash"] = digest
     state["bolt"] = 1
     state["bolt_base"] = bolt_base
+    state["retries"] = 0
     fb = ws.artifact("human_feedback.md")
     if fb.exists():
         fb.unlink()
@@ -3900,12 +3382,7 @@ def cmd_approve_spec(ws, args):
     emit_chained(ws, state, cfg, _trans_str("SPEC_APPROVAL", "BUILD", f"spec_hash={digest[:12]}..."))
 
 
-# Stages where the frozen spec may be amended. BUILD and BOLT_CHECK are both
-# "a bolt is under way and its contract is still being discovered"; everything
-# else either has no frozen spec (SEED … SPEC_APPROVAL) or is past the point
-# where a contract change could be honored (GATE runs against a contract that
-# was just amended — re-run the bolt — and REVIEW/after is downstream).
-AMEND_SPEC_STAGES = {"BUILD", "BOLT_CHECK"}
+AMEND_SPEC_STAGES = {"BUILD", "CHECK"}
 
 
 def cmd_amend_spec(ws, args):
@@ -3924,7 +3401,7 @@ def cmd_amend_spec(ws, args):
     # 2. State the orchestrator has not observed is not a basis for a contract.
     require_fresh_poll(ws, state)
     # 3. Only while a bolt is under way (BUILD) or right after one was accepted
-    #    (BOLT_CHECK, where the amendment binds the *next* bolt).
+    #    (CHECK, where the amendment binds the *next* bolt).
     require_stage(state, AMEND_SPEC_STAGES, "amend-spec")
     cfg = load_config(ws)
     # 4. A human decision, recorded under a human name (exit 5 otherwise).
@@ -3937,11 +3414,11 @@ def cmd_amend_spec(ws, args):
     loop = state["loop"]
     bolt = state["bolt"]
     stage = state["stage"]
-    spec_path = ws.artifact("04_spec.md")
+    spec_path = ws.artifact("01_spec.md")
     # 6. There must be a frozen contract to amend; otherwise `approve-spec`
     #    (or `advance`) is the right command, not this one.
     if not spec_path.exists():
-        die("amend-spec: 04_spec.md not found — there is no frozen spec to amend. "
+        die("amend-spec: 01_spec.md not found — there is no frozen spec to amend. "
             "Run 'approve-spec' first.", EXIT_FAIL)
     old_hash = state.get("spec_hash", "")
     if not old_hash:
@@ -3956,7 +3433,7 @@ def cmd_amend_spec(ws, args):
     spec_errors = lint_spec(spec)
     if spec_errors:
         die(
-            "amend-spec: the amended 04_spec.md does not pass spec lint; nothing was "
+            "amend-spec: the amended 01_spec.md does not pass spec lint; nothing was "
             "written and the frozen hash is unchanged:\n  " + "\n  ".join(spec_errors),
             EXIT_FAIL,
         )
@@ -3972,7 +3449,7 @@ def cmd_amend_spec(ws, args):
         # byte-identical to the frozen one. Say so instead of pretending.
         audit(ws, "SPEC_AMEND_NOOP", loop=loop, bolt=bolt, approved_by=approver,
               reason=reason, old_hash=old_hash, new_hash=pre_stamp_digest)
-        die("amend-spec: 04_spec.md is unchanged — the digest is identical to the frozen one "
+        die("amend-spec: 01_spec.md is unchanged — the digest is identical to the frozen one "
             f"({old_hash[:12]}...). Edit the contract first, then amend.", EXIT_FAIL)
     # Stamp the amendment trail BEFORE writing, so the record is part of the
     # contract the digest covers — next to the approval, never in place of it.
@@ -4013,7 +3490,7 @@ def cmd_amend_spec(ws, args):
 
 
 def _record_amendment(spec, ts, approver, reason):
-    """Append one amendment record to 04_spec.md Section 6.
+    """Append one amendment record to 01_spec.md Section 6.
 
     Keeps a real trail instead of overwriting the approval: Section 6 gains a
     masked `Amendments` line listing every amendment (oldest first) and a
@@ -4041,75 +3518,26 @@ def cmd_advance(ws, args):
     advance_state(ws, state)
 
 
-def advance_state(ws, state):
-    """Validate the current stage's outputs and perform the real transition.
 
-    Split out of cmd_advance so `run-worker` moves the machine forward through
-    exactly the same validation, not a reimplementation. The caller has already
-    loaded state, checked the worker guard, the fresh poll, the stage and the
-    breaker; this function loads the config and either transitions (saving,
-    auditing, printing and chaining) or exits with the validation failure.
-    """
+def advance_state(ws, state):
+    """Validate the current worker stage's outputs and perform its transition."""
     stage = state["stage"]
     loop = state["loop"]
     cfg = load_config(ws)
 
-    if stage == "SCAN":
-        ok, msg = validate_artifact(ws, "01_sinais.md", loop)
+    if stage == "SPEC":
+        ok, msg = validate_artifact(ws, "01_spec.md", loop)
         if not ok:
             die(msg, EXIT_FAIL)
-        changed, unchanged = check_baseline_changed(ws, state, "SCAN")
-        if not changed:
-            die(f"artifact unchanged since SCAN was entered: {', '.join(unchanged)}", EXIT_FAIL)
-        _run_prose_lint(ws, ["01_sinais.md"])
-        # C3 Checks: SCAN advance
-        sinais_text = ws.artifact("01_sinais.md").read_text(encoding="utf-8")
-        errs, warns = lint_scan_checks(sinais_text)
-        for w in warns:
-            sys.stderr.write(f"warning: {w}\n")
-        if errs:
-            die("SCAN advance checks failed:\n  " + "\n  ".join(errs), EXIT_FAIL)
-        state["stage"] = "CHOOSE_SCOPE"
-        state["awaiting_human"] = True
-        save_state(ws, state)
-        audit(ws, "TRANSITION", event="advance", to="CHOOSE_SCOPE")
-        print(_trans_str("SCAN", "CHOOSE_SCOPE"))
-        emit_chained(ws, state, cfg, _trans_str("SCAN", "CHOOSE_SCOPE"))
-
-    elif stage == "PROTOTYPE":
-        ok, msg = validate_artifact(ws, "02_prototype_log.md", loop, require_files=True)
-        if not ok:
-            die(msg, EXIT_FAIL)
-        changed, unchanged = check_baseline_changed(ws, state, "PROTOTYPE")
-        if not changed:
-            die(f"artifact unchanged since PROTOTYPE was entered: {', '.join(unchanged)}", EXIT_FAIL)
-        state["stage"] = "PROTO_CHECK"
-        state["awaiting_human"] = True
-        save_state(ws, state)
-        audit(ws, "TRANSITION", event="advance", to="PROTO_CHECK")
-        print(_trans_str("PROTOTYPE", "PROTO_CHECK"))
-        emit_chained(ws, state, cfg, _trans_str("PROTOTYPE", "PROTO_CHECK"))
-
-    elif stage == "SPEC":
-        ok1, m1 = validate_artifact(ws, "03_intent.md", loop)
-        ok2, m2 = validate_artifact(ws, "04_spec.md", loop)
-        if not ok1:
-            die(m1, EXIT_FAIL)
-        if not ok2:
-            die(m2, EXIT_FAIL)
         changed, unchanged = check_baseline_changed(ws, state, "SPEC")
         if not changed:
             die(f"artifact unchanged since SPEC was entered: {', '.join(unchanged)}", EXIT_FAIL)
-        _run_prose_lint(ws, ["03_intent.md", "04_spec.md"])
-        # B3: lint_spec on 04_spec.md
-        spec_text = ws.artifact("04_spec.md").read_text(encoding="utf-8")
-        spec_errors = lint_spec(spec_text)
-        # C3 Checks: SPEC advance open questions in 03
-        intent_text = ws.artifact("03_intent.md").read_text(encoding="utf-8")
-        oq_errors, oq_warns = lint_spec_open_questions(intent_text)
+        _run_prose_lint(ws, ["01_spec.md"])
+        spec_text = ws.artifact("01_spec.md").read_text(encoding="utf-8")
+        oq_errors, oq_warns = lint_spec_open_questions(spec_text)
         for w in oq_warns:
             sys.stderr.write(f"warning: {w}\n")
-        all_errs = spec_errors + oq_errors
+        all_errs = lint_spec(spec_text) + oq_errors
         if all_errs:
             die("SPEC advance checks failed:\n  " + "\n  ".join(all_errs), EXIT_FAIL)
         state["stage"] = "SPEC_APPROVAL"
@@ -4118,8 +3546,9 @@ def advance_state(ws, state):
         audit(ws, "TRANSITION", event="advance", to="SPEC_APPROVAL")
         print(_trans_str("SPEC", "SPEC_APPROVAL"))
         emit_chained(ws, state, cfg, _trans_str("SPEC", "SPEC_APPROVAL"))
+        return
 
-    elif stage == "BUILD":
+    if stage == "BUILD":
         ok, msg = validate_artifact(ws, "BOLT", loop, bolt=state["bolt"])
         if not ok:
             die(msg, EXIT_FAIL)
@@ -4132,75 +3561,36 @@ def advance_state(ws, state):
         audit(ws, "TRANSITION", event="advance", to="GATE")
         print(_trans_str("BUILD", "GATE"))
         emit_chained(ws, state, cfg, _trans_str("BUILD", "GATE"))
+        return
 
-    elif stage == "REVIEW":
-        review_path = ws.artifact("06_review.md")
+    if stage == "REVIEW":
+        review_path = ws.artifact("03_review.md")
         if not review_path.exists():
-            die("06_review.md not found", EXIT_FAIL)
-        with open(review_path, "r", encoding="utf-8") as fh:
-            first = fh.readline().strip()
+            die("03_review.md not found", EXIT_FAIL)
+        first = review_path.read_text(encoding="utf-8").splitlines()[0].strip() if review_path.read_text(encoding="utf-8").splitlines() else ""
         if first.startswith("STATUS: APPROVED"):
-            # Leaving REVIEW restores the files sealed for blind review, at
-            # their original paths and byte-identical, before anything else
-            # touches them (BOLT_CHECK offers 05_evidence.md back to the human).
             unseal_on_exit(ws, state)
             state["retries"] = 0
             le = ws.artifact("last_error.txt")
             if le.exists():
                 le.unlink()
-            state["stage"] = "BOLT_CHECK"
+            state["stage"] = "CHECK"
             state["awaiting_human"] = True
             save_state(ws, state)
-            audit(ws, "TRANSITION", event="advance", to="BOLT_CHECK", review="APPROVED")
-            print(_trans_str("REVIEW", "BOLT_CHECK", "APPROVED"))
-            emit_chained(ws, state, cfg, _trans_str("REVIEW", "BOLT_CHECK", "APPROVED"))
+            audit(ws, "TRANSITION", event="advance", to="CHECK", review="APPROVED")
+            print(_trans_str("REVIEW", "CHECK", "APPROVED"))
+            emit_chained(ws, state, cfg, _trans_str("REVIEW", "CHECK", "APPROVED"))
         elif first.startswith("STATUS: BLOCKED"):
             unseal_on_exit(ws, state)
-            with open(review_path, "r", encoding="utf-8") as fh:
-                review_text = fh.read()
-            with open(ws.artifact("last_error.txt"), "w", encoding="utf-8") as fh:
-                fh.write(review_text)
+            review_text = review_path.read_text(encoding="utf-8")
+            ws.artifact("last_error.txt").write_text(review_text, encoding="utf-8")
             _handle_failure(ws, state, "REVIEW blocked", EXIT_FAIL, advance=True)
         else:
-            die(f"advance: 06_review.md line 1 must be 'STATUS: APPROVED' or 'STATUS: BLOCKED', got: {first!r}", EXIT_FAIL)
+            die("advance: 03_review.md line 1 must be 'STATUS: APPROVED' or "
+                f"'STATUS: BLOCKED', got: {first!r}", EXIT_FAIL)
+        return
 
-    elif stage == "PUBLISH":
-        ok, msg = validate_artifact(ws, "07_release.md", loop)
-        if not ok:
-            die(msg, EXIT_FAIL)
-        changed, unchanged = check_baseline_changed(ws, state, "PUBLISH")
-        if not changed:
-            die(f"artifact unchanged since PUBLISH was entered: {', '.join(unchanged)}", EXIT_FAIL)
-        _run_prose_lint(ws, ["07_release.md"])
-        state["stage"] = "DEPLOY_CONFIRM"
-        state["awaiting_human"] = True
-        save_state(ws, state)
-        audit(ws, "TRANSITION", event="advance", to="DEPLOY_CONFIRM")
-        print(_trans_str("PUBLISH", "DEPLOY_CONFIRM"))
-        emit_chained(ws, state, cfg, _trans_str("PUBLISH", "DEPLOY_CONFIRM"))
-
-    elif stage == "MEASURE":
-        ok1, m1 = validate_artifact(ws, "08_medicoes.md", loop)
-        ok2, m2 = validate_artifact(ws, "09_next_loop.md", loop)
-        if not ok1:
-            die(m1, EXIT_FAIL)
-        if not ok2:
-            die(m2, EXIT_FAIL)
-        changed, unchanged = check_baseline_changed(ws, state, "MEASURE")
-        if not changed:
-            die(f"artifact unchanged since MEASURE was entered: {', '.join(unchanged)}", EXIT_FAIL)
-        _run_prose_lint(ws, ["08_medicoes.md", "09_next_loop.md"])
-        # B4: lint_metrics on 08_medicoes.md
-        med_text = ws.artifact("08_medicoes.md").read_text(encoding="utf-8")
-        metric_errors = lint_metrics(med_text)
-        if metric_errors:
-            die("MEASURE advance checks failed:\n  " + "\n  ".join(metric_errors), EXIT_FAIL)
-        state["stage"] = "CLOSE_LOOP"
-        state["awaiting_human"] = True
-        save_state(ws, state)
-        audit(ws, "TRANSITION", event="advance", to="CLOSE_LOOP")
-        print(_trans_str("MEASURE", "CLOSE_LOOP"))
-        emit_chained(ws, state, cfg, _trans_str("MEASURE", "CLOSE_LOOP"))
+    die(f"advance is invalid in stage {stage}", EXIT_FAIL)
 
 
 def cmd_run_worker(ws, args):
@@ -4449,14 +3839,14 @@ def _git_changed_paths(ws, base):
 
 
 def _parse_bolt_allowed_files(ws, bolt):
-    r"""Parse the allowed-file list for `bolt` from 04_spec.md Section 4.
+    r"""Parse the allowed-file list for `bolt` from 01_spec.md Section 4.
 
     The heading regex is ^###\s+`?Bolt\s+0*(\d+)`? and the block runs to the
     next `### `/`## `. In it, find the line containing 'Files Allowed to
     Create/Modify', then take the following indented bullet lines (^\s+-\s+).
     Strip backticks and a leading './'.
     """
-    spec_path = ws.artifact("04_spec.md")
+    spec_path = ws.artifact("01_spec.md")
     if not spec_path.exists():
         return []
     with open(spec_path, "r", encoding="utf-8") as fh:
@@ -4560,6 +3950,18 @@ def _next_attempt_dir(ws, bolt):
     return d
 
 
+
+def _captured_output(*chunks):
+    """Combine subprocess captured stdout/stderr whether text or bytes."""
+    out = []
+    for chunk in chunks:
+        if isinstance(chunk, bytes):
+            out.append(chunk.decode("utf-8", errors="replace"))
+        elif isinstance(chunk, str):
+            out.append(chunk)
+    return "".join(out)
+
+
 def cmd_gate(ws, args):
     check_worker_guard()
     state = load_state(ws)
@@ -4570,9 +3972,9 @@ def cmd_gate(ws, args):
     bolt = state["bolt"]
 
     # 1. Hash check first
-    spec_path = ws.artifact("04_spec.md")
+    spec_path = ws.artifact("01_spec.md")
     if not spec_path.exists():
-        die("04_spec.md not found", EXIT_FAIL)
+        die("01_spec.md not found", EXIT_FAIL)
     stored = state.get("spec_hash", "")
     if not stored:
         die("gate: spec_hash not set in state.json. Run 'approve-spec' first.", EXIT_FAIL)
@@ -4580,7 +3982,7 @@ def cmd_gate(ws, args):
     if actual != stored:
         with open(ws.artifact("last_error.txt"), "w", encoding="utf-8") as fh:
             fh.write(
-                "SPEC_TAMPER: 04_spec.md digest mismatch.\n"
+                "SPEC_TAMPER: 01_spec.md digest mismatch.\n"
                 f"  expected: {stored}\n"
                 f"  actual:   {actual}\n"
             )
@@ -4588,7 +3990,7 @@ def cmd_gate(ws, args):
         # write a fresh evidence report even on tamper
         _write_evidence(ws, state, cfg, tamper=True, gate_results=[], plugin_results=[],
                         verdict="FAIL", reason="SPEC_TAMPER")
-        sys.stderr.write(f"error: SPEC_TAMPER: 04_spec.md digest mismatch.\n")
+        sys.stderr.write(f"error: SPEC_TAMPER: 01_spec.md digest mismatch.\n")
         sys.exit(EXIT_TAMPER)
 
     # 2. "configured" check: gates list non-empty, every gate cmd non-blank,
@@ -4643,23 +4045,7 @@ def cmd_gate(ws, args):
     bolt_path = ws.bolt_path(bolt)
     bolt_exists = bolt_path.exists()
 
-    # 5. Prototype isolation check (informational WARN; does NOT fail the gate)
-    isolation = "SKIPPED"
-    if (ws.repo_root / ".git").exists():
-        try:
-            r = subprocess.run(
-                ["git", "grep", "-l", "-F", "--untracked", ".prumo/prototypes/",
-                 "--", ".", ":(exclude).prumo", ":(exclude)*.md", ":(exclude).gitignore"],
-                cwd=ws.repo_root, capture_output=True, text=True,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                isolation = "WARN: " + r.stdout.strip()
-            else:
-                isolation = "PASS"
-        except Exception:
-            isolation = "SKIPPED"
-
-    # 6. Run gates (B5: timeouts + per-attempt log files)
+    # 5. Run gates (B5: timeouts + per-attempt log files)
     attempt_dir = _next_attempt_dir(ws, bolt)
     gate_results = []
     failed = None
@@ -4677,9 +4063,7 @@ def cmd_gate(ws, args):
             out = (r.stdout or "") + (r.stderr or "")
         except subprocess.TimeoutExpired as exc:
             exit_code = "TIMEOUT"
-            out = (exc.stdout or "") + (exc.stderr or "") if isinstance(exc.stdout, str) else ""
-            if not isinstance(out, str):
-                out = ""
+            out = _captured_output(exc.stdout, exc.stderr)
         duration = (_dt.datetime.now(_dt.timezone.utc) - started).total_seconds()
         out_tail = out[-2000:]
         gate_results.append({
@@ -4738,7 +4122,7 @@ def cmd_gate(ws, args):
     _write_evidence(ws, state, cfg, tamper=False, gate_results=gate_results,
                     plugin_results=plugin_results, verdict=verdict,
                     reason=None if failed is None else failed["name"],
-                    bolt_exists=bolt_exists, isolation=isolation,
+                    bolt_exists=bolt_exists,
                     scope_status=scope_status,
                     out_of_scope=out_of_scope, allowed_files=allowed_files)
 
@@ -4790,15 +4174,14 @@ def _gate_env(ws, state):
     return env
 
 
+
 def _parse_acceptance_criteria(ws):
-    """Parse AC rows from 04_spec.md Section 3. Returns list of (id, method)."""
-    spec_path = ws.artifact("04_spec.md")
+    """Parse AC rows from 01_spec.md Section 3. Returns list of (id, method)."""
+    spec_path = ws.artifact("01_spec.md")
     if not spec_path.exists():
         return []
-    with open(spec_path, "r", encoding="utf-8") as fh:
-        text = fh.read()
+    text = spec_path.read_text(encoding="utf-8")
     lines = text.split("\n")
-    # find Section 3
     start = None
     for idx, ln in enumerate(lines):
         if ln.startswith("## 3."):
@@ -4812,23 +4195,29 @@ def _parse_acceptance_criteria(ws):
             end = idx
             break
     acs = []
-    pat = re.compile(r"^\|\s*`(AC-[0-9]+)`\s*\|.*\|\s*`([A-Z_]+)`\s*\|\s*[^|]*\|\s*$")
     for ln in lines[start:end]:
-        m = pat.match(ln)
-        if m:
-            acs.append((m.group(1), m.group(2)))
+        if not re.match(r"^\|\s*`?AC-\d+`?\s*\|", ln):
+            continue
+        cells = [c.strip() for c in ln.split("|")]
+        cells = [c for c in cells if c != ""]
+        if len(cells) < 3:
+            continue
+        ac_id = cells[0].strip("` ")
+        method = cells[2].strip("` ")
+        if re.fullmatch(r"AC-\d+", ac_id) and re.fullmatch(r"[A-Z_]+", method):
+            acs.append((ac_id, method))
     return acs
 
 
 def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
-                    verdict, reason=None, bolt_exists=False, isolation="SKIPPED",
+                    verdict, reason=None, bolt_exists=False,
                     scope_status="SKIPPED", out_of_scope=None, allowed_files=None):
-    """Write 05_evidence.md fresh every run, including on FAIL/tamper."""
+    """Write 02_evidence.md fresh every run, including on FAIL/tamper."""
     loop = state["loop"]
     bolt = state["bolt"]
     ts = now_iso()
     stored = state.get("spec_hash", "")
-    actual = spec_digest(ws.artifact("04_spec.md")) if ws.artifact("04_spec.md").exists() else ""
+    actual = spec_digest(ws.artifact("01_spec.md")) if ws.artifact("01_spec.md").exists() else ""
     out_of_scope = out_of_scope or []
     allowed_files = allowed_files or []
 
@@ -4839,7 +4228,7 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
     lines.append(f"- **Bolt:** `bolt_{bolt:02d}`")
     lines.append("- **Generated By:** `prumo.py gate` (Deterministic Runner)")
     lines.append(f"- **Executed At:** `{ts}`")
-    lines.append("- **Spec Reference:** `.prumo/artifacts/04_spec.md`")
+    lines.append("- **Spec Reference:** `.prumo/artifacts/01_spec.md`")
     lines.append(f"- **Frozen Spec SHA-256:** `{stored}`")
     lines.append(f"- **Actual Spec SHA-256:** `{actual}`")
     lines.append(f"- **Attempt:** `{state['retries'] + 1}`")
@@ -4847,12 +4236,12 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append("## 1. Spec Integrity & Sandbox Boundary Checks")
+    lines.append("## 1. Spec Integrity & Bolt Boundary Checks")
     lines.append("")
     lines.append("| Security Check | Expected | Actual | Status |")
     lines.append("| :--- | :--- | :--- | :--- |")
     match_status = "MATCH" if (not tamper and stored == actual) else "MISMATCH"
-    lines.append(f"| `04_spec.md` SHA-256 Digest | `{stored}` | `{actual}` | `{match_status}` |")
+    lines.append(f"| `01_spec.md` SHA-256 Digest | `{stored}` | `{actual}` | `{match_status}` |")
     bolt_status = "PASS" if bolt_exists else "FAIL"
     lines.append(f"| `bolts/bolt_{bolt:02d}.md` Presence | Exists | {'Exists' if bolt_exists else 'Missing'} | `{bolt_status}` |")
     # Bolt File Scope row (B2)
@@ -4864,13 +4253,6 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
         lines.append(f"| Bolt File Scope | allowed list from 04 §4 | out-of-scope: {', '.join(out_of_scope)} | `FAIL` |")
     else:
         lines.append(f"| Bolt File Scope | allowed list from 04 §4 | all in scope | `PASS` |")
-    if isolation == "PASS":
-        iso_status = "PASS"
-    elif isolation == "SKIPPED":
-        iso_status = "SKIPPED"
-    else:
-        iso_status = "WARN"
-    lines.append(f"| Prototype Isolation (`src/` imports) | `0` references to `.prumo/prototypes/` | `{isolation}` | `{iso_status}` |")
     lines.append("")
     lines.append("---")
     lines.append("")
@@ -4917,13 +4299,13 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append("## 4. Acceptance Criteria Gate Mapping (`04_spec.md`)")
+    lines.append("## 4. Acceptance Criteria Gate Mapping (`01_spec.md`)")
     lines.append("")
     lines.append("| Criterion ID | Verification Method | Gate Result | Notes |")
     lines.append("| :--- | :--- | :--- | :--- |")
     acs = _parse_acceptance_criteria(ws)
     if not acs:
-        lines.append("| _none_ | _none_ | `PENDING_REVIEW` | No ACs found in 04_spec.md Section 3 |")
+        lines.append("| _none_ | _none_ | `PENDING_REVIEW` | No ACs found in 01_spec.md Section 3 |")
     else:
         visual_status = "SKIPPED"
         for p in plugin_results:
@@ -4943,7 +4325,7 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
     lines.append("## 5. State Machine Transition")
     lines.append("")
     if tamper:
-        lines.append("- **Next Stage:** `GATE` (unchanged; restore 04_spec.md or re-run approval)")
+        lines.append("- **Next Stage:** `GATE` (unchanged; restore the frozen 01_spec.md bytes recorded by the digest)")
         lines.append("- **Failure Dump Path:** `.prumo/artifacts/last_error.txt`")
     elif verdict == "PASS":
         lines.append("- **Next Stage:** `REVIEW`")
@@ -4957,7 +4339,7 @@ def _write_evidence(ws, state, cfg, tamper, gate_results, plugin_results,
     lines.append(f"- **Retries Used:** `{state['retries']} / {cfg['max_retries']}`")
     lines.append("")
 
-    with open(ws.artifact("05_evidence.md"), "w", encoding="utf-8") as fh:
+    with open(ws.artifact("02_evidence.md"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
 
 
@@ -4965,10 +4347,10 @@ def cmd_next_bolt(ws, args):
     check_worker_guard()
     state = load_state(ws)
     require_fresh_poll(ws, state)
-    require_stage(state, {"BOLT_CHECK"}, "next-bolt")
+    require_stage(state, {"CHECK"}, "next-bolt")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
-    # Defensive: REVIEW always unseals before BOLT_CHECK, but a workspace
+    # Defensive: REVIEW always unseals before CHECK, but a workspace
     # written by an interrupted command must never carry sealed files into the
     # next bolt (the bolt report below has to exist at its real path).
     unseal_on_exit(ws, state)
@@ -4999,18 +4381,18 @@ def cmd_next_bolt(ws, args):
     enter_stage(ws, state, "BUILD")
     save_state(ws, state)
     audit(ws, "TRANSITION", event="next-bolt", to="BUILD", bolt=state["bolt"], approved_by=approver)
-    print(_trans_str("BOLT_CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
-    emit_chained(ws, state, cfg, _trans_str("BOLT_CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
+    print(_trans_str("CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
+    emit_chained(ws, state, cfg, _trans_str("CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
 
 
 def cmd_steer(ws, args):
     check_worker_guard()
     state = load_state(ws)
     require_fresh_poll(ws, state)
-    if state["stage"] not in {"BOLT_CHECK"} and not state.get("circuit_broken"):
+    if state["stage"] not in {"CHECK"} and not state.get("circuit_broken"):
         die(
             f"command 'steer' is invalid in stage {state['stage']}. "
-            f"Expected stage BOLT_CHECK or circuit_broken.",
+            f"Expected stage CHECK or circuit_broken.",
             EXIT_FAIL,
         )
     cfg = load_config(ws)
@@ -5042,34 +4424,6 @@ def cmd_steer(ws, args):
     emit_chained(ws, state, cfg, "steer -> Build (human_feedback.md written)")
 
 
-def cmd_finish_build(ws, args):
-    check_worker_guard()
-    state = load_state(ws)
-    require_fresh_poll(ws, state)
-    require_stage(state, {"BOLT_CHECK"}, "finish-build")
-    cfg = load_config(ws)
-    approver = require_approver(ws, args, cfg)
-    bolt = state["bolt"]
-    bp = ws.bolt_path(bolt)
-    if bp.exists():
-        with open(bp, "r", encoding="utf-8") as fh:
-            text = fh.read()
-        text = set_field(text, "6", "Decision", "`FINISH_BUILD`")
-        text = set_field(text, "6", "Human Steering Notes", "")
-        text = set_field(text, "6", "Approved By", f"`{approver}`")
-        text = set_field(text, "6", "Recorded At", f"`{now_iso()}`")
-        with open(bp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-    fb = ws.artifact("human_feedback.md")
-    if fb.exists():
-        fb.unlink()
-    enter_stage(ws, state, "PUBLISH")
-    save_state(ws, state)
-    audit(ws, "TRANSITION", event="finish-build", to="PUBLISH", approved_by=approver)
-    print(_trans_str("BOLT_CHECK", "PUBLISH"))
-    emit_chained(ws, state, cfg, _trans_str("BOLT_CHECK", "PUBLISH"))
-
-
 def cmd_reset_breaker(ws, args):
     check_worker_guard()
     state = load_state(ws)
@@ -5088,12 +4442,9 @@ def cmd_reset_breaker(ws, args):
     emit_chained(ws, state, cfg, "reset-breaker -> Build (last_error.txt kept)")
 
 
-REWORK_ROUTES = {
-    "CHOOSE_SCOPE": ("SCAN", "01_sinais.md"),
-    "SPEC_APPROVAL": ("SPEC", "03_intent.md + 04_spec.md"),
-    "DEPLOY_CONFIRM": ("PUBLISH", "07_release.md"),
-    "CLOSE_LOOP": ("MEASURE", "08_medicoes.md + 09_next_loop.md"),
-}
+REWORK_ROUTES = {"SPEC_APPROVAL": "SPEC"}
+
+
 
 
 def cmd_rework(ws, args):
@@ -5124,44 +4475,11 @@ def cmd_rework(ws, args):
                  f"{stage_label(stage)} -> {stage_label(target)} (rework: rewrite {outputs} incorporating human_feedback.md)")
 
 
-def cmd_confirm_deploy(ws, args):
-    check_worker_guard()
-    state = load_state(ws)
-    require_fresh_poll(ws, state)
-    require_stage(state, {"DEPLOY_CONFIRM"}, "confirm-deploy")
-    cfg = load_config(ws)
-    approver = require_approver(ws, args, cfg)
-    ts = now_iso()
-    rel_path = ws.artifact("07_release.md")
-    if not rel_path.exists():
-        die("07_release.md not found", EXIT_FAIL)
-    with open(rel_path, "r", encoding="utf-8") as fh:
-        text = fh.read()
-    text = set_field(text, None, "Release Status", "`DEPLOYED`")
-    text = set_field(text, None, "Target Version / Tag", f"`{args.tag or 'NOT PROVIDED'}`")
-    text = set_field(text, "4", "Decision", "`DEPLOYED`")
-    text = set_field(text, "4", "Release Tag / Commit SHA", f"`{args.tag or 'NOT PROVIDED'}`")
-    text = set_field(text, "4", "Live URL / Artifact Location", f"`{args.url or 'NOT PROVIDED'}`")
-    text = set_field(text, "4", "Human Notes", args.notes or "`NOT PROVIDED`")
-    text = set_field(text, "4", "Approved By", f"`{approver}`")
-    text = set_field(text, "4", "Confirmed At", f"`{ts}`")
-    with open(rel_path, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    fb = ws.artifact("human_feedback.md")
-    if fb.exists():
-        fb.unlink()
-    enter_stage(ws, state, "MEASURE")
-    save_state(ws, state)
-    audit(ws, "TRANSITION", event="confirm-deploy", to="MEASURE", approved_by=approver)
-    print(_trans_str("DEPLOY_CONFIRM", "MEASURE"))
-    emit_chained(ws, state, cfg, _trans_str("DEPLOY_CONFIRM", "MEASURE"))
-
-
 def cmd_close_loop(ws, args):
     check_worker_guard()
     state = load_state(ws)
     require_fresh_poll(ws, state)
-    require_stage(state, {"CLOSE_LOOP"}, "close-loop")
+    require_stage(state, {"CHECK"}, "close-loop")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
     loop = state["loop"]
@@ -5184,24 +4502,7 @@ def cmd_close_loop(ws, args):
         )
     hist.mkdir(parents=True, exist_ok=True)
 
-    # 2. Fill in Section 4 and Closure Status of 09
-    nl_path = ws.artifact("09_next_loop.md")
-    if nl_path.exists():
-        with open(nl_path, "r", encoding="utf-8") as fh:
-            text = fh.read()
-        decision = "ARCHIVE_AND_STOP" if not args.next else "START_NEXT_LOOP"
-        text = set_field(text, "4", "Closure Decision", f"`{decision}`")
-        text = set_field(text, "4", "Selected Candidate for `loop_%02d`" % (loop + 1),
-                         f"`{args.candidate or 'NONE'}`")
-        text = set_field(text, "4", "Archive Path", f"`.prumo/history/loop_{loop:02d}/`")
-        text = set_field(text, "4", "Human Notes for Next `00_seed.md`", args.notes or "`NOT PROVIDED`")
-        text = set_field(text, "4", "Approved By", f"`{approver}`")
-        text = set_field(text, "4", "Closed At", f"`{ts}`")
-        text = set_field(text, None, "Closure Status", f"`{decision}`")
-        with open(nl_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-
-    # 3. Move artifacts/* to history/loop_XX/
+    # Move artifacts/* to history/loop_XX/
     if ws.artifacts_dir.exists():
         for item in ws.artifacts_dir.iterdir():
             if item.name == "bolts":
@@ -5214,20 +4515,6 @@ def cmd_close_loop(ws, args):
                 shutil.move(str(item), str(hist / item.name))
             else:
                 shutil.move(str(item), str(hist / item.name))
-
-    proto = ws.proto_dir(loop)
-    if proto.exists() and any(proto.iterdir()):
-        shutil.move(str(proto), str(hist / "prototypes"))
-    else:
-        (hist / "prototypes").mkdir(parents=True, exist_ok=True)
-
-    pivots_root = ws.prototypes_dir / "_pivots"
-    if pivots_root.exists():
-        dest_pivots = hist / "pivots"
-        dest_pivots.mkdir(parents=True, exist_ok=True)
-        for d in pivots_root.iterdir():
-            if d.name.startswith(f"loop_{loop:02d}_"):
-                shutil.move(str(d), str(dest_pivots / d.name))
 
     # 4. Save state.json snapshot into archive
     with open(hist / "state.json", "w", encoding="utf-8") as fh:
@@ -5248,26 +4535,23 @@ def cmd_close_loop(ws, args):
         state["loop"] = loop + 1
         state["stage"] = "SEED"
         state["bolt"] = 1
-        state["proto_round"] = 1
         state["retries"] = 0
         state["awaiting_human"] = True
         state["circuit_broken"] = False
-        state["selected_scope"] = ""
         state["spec_hash"] = ""
         state["bolt_base"] = ""
         state["baseline"] = {}
         save_state(ws, state)
         seed_artifacts(ws, state["loop"])
-        ws.proto_dir(state["loop"]).mkdir(parents=True, exist_ok=True)
         audit(ws, "TRANSITION", event="close-loop-next", to="SEED", loop=state["loop"], approved_by=approver)
-        print(_trans_str("CLOSE_LOOP", "SEED", f"run {state['loop']:02d}"))
-        emit_chained(ws, state, cfg, _trans_str("CLOSE_LOOP", "SEED", f"run {state['loop']:02d}"))
+        print(_trans_str("CHECK", "SEED", f"run {state['loop']:02d}"))
+        emit_chained(ws, state, cfg, _trans_str("CHECK", "SEED", f"run {state['loop']:02d}"))
     else:
         state["stage"] = "DONE"
         save_state(ws, state)
         audit(ws, "TRANSITION", event="close-loop", to="DONE", approved_by=approver)
-        print(_trans_str("CLOSE_LOOP", "DONE"))
-        emit_chained(ws, state, cfg, _trans_str("CLOSE_LOOP", "DONE"))
+        print(_trans_str("CHECK", "DONE"))
+        emit_chained(ws, state, cfg, _trans_str("CHECK", "DONE"))
 
 
 # --------------------------------------------------------------------------- #
@@ -5337,18 +4621,12 @@ footer { margin-top: 3rem; color: #9a958c; font-size: .75rem; }
 
 # Friendly renderings of audit TRANSITION events for the decision log.
 _AUDIT_ROW_EVENTS = {
-    "seed": "Seed approved — scanning begins",
-    "choose": "Scope chosen",
-    "proto-lock": "Prototype locked",
-    "proto-refine": "Prototype refinement round",
-    "proto-pivot": "Prototype pivoted",
+    "seed": "Seed approved — specification begins",
     "approve-spec": "Spec approved and frozen — build begins",
     "amend-spec": "Spec amended mid-build",
     "gate-pass": "Gate passed — review begins",
     "next-bolt": "Next build pass",
     "steer": "Build pass steered with feedback",
-    "finish-build": "Build finished — publishing",
-    "confirm-deploy": "Deploy confirmed — measuring begins",
     "rework": "Sent back for rework",
     "close-loop": "Run closed",
     "close-loop-next": "Run closed — next run started",
@@ -5380,6 +4658,35 @@ def _load_config_raw(ws):
         return {}
 
 
+
+def _split_audit_line(line):
+    """Split an audit line on unquoted pipes, preserving pipes inside JSON strings."""
+    parts = []
+    buf = []
+    in_string = False
+    escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_string:
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            buf.append(ch)
+            continue
+        if ch == "|" and not in_string:
+            parts.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf).strip())
+    return parts
+
+
 def _audit_rows(ws, limit=60):
     """Parse audit.log into human-readable decision rows, newest first.
 
@@ -5395,7 +4702,7 @@ def _audit_rows(ws, limit=60):
     except (OSError, UnicodeDecodeError):
         return rows
     for ln in lines:
-        parts = [p.strip() for p in ln.split("|")]
+        parts = _split_audit_line(ln)
         if len(parts) < 2:
             continue
         event = parts[1]
@@ -5681,13 +4988,13 @@ def cmd_dashboard(ws, args):
 # Argument parser
 # --------------------------------------------------------------------------- #
 
+
 def build_parser():
     p = argparse.ArgumentParser(prog="prumo.py", description="Prumo CLI")
     p.add_argument("--root", help="Override the .prumo workspace location.")
     sub = p.add_subparsers(dest="command")
 
     def chain_json(parser):
-        """Every state-mutating command can chain the next directive as JSON."""
         parser.add_argument(
             "--json", action="store_true",
             help="After a successful transition, also print the next directive as JSON.",
@@ -5695,109 +5002,49 @@ def build_parser():
         return parser
 
     sub.add_parser("init", help="Initialize the .prumo workspace.")
-    s = sub.add_parser("status", help="Print current state summary.")
+    sub.add_parser("status", help="Print current state summary.")
     s = sub.add_parser("next", help="Print the next orchestrator directive.")
     s.add_argument("--json", action="store_true", help="Emit machine-readable JSON for orchestrators.")
     s = chain_json(sub.add_parser("rework", help="Send work back to the worker stage with feedback."))
     s.add_argument("--feedback", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("advance", help="Validate artifacts and transition state."))
+    chain_json(sub.add_parser("advance", help="Validate artifacts and transition state."))
     s = chain_json(sub.add_parser(
         "run-worker",
         help="OPTIONAL, off by default: run the configured headless worker, then advance.",
-        description=(
-            "Run the configured headless worker for the current stage, then advance "
-            "through the real validation. OPTIONAL and OFF BY DEFAULT: it requires "
-            "config.json 'worker_runner' to be a command template containing "
-            "{prompt_file} (e.g. \"claude -p {prompt_file}\"). With the default "
-            "'subagent' this command exits 1 and the orchestrator dispatches a "
-            "sub-session instead. The template is split into arguments and run "
-            "without a shell; the child receives PRUMO_MODE=worker and "
-            "PRUMO_WORKER_STAGE=<stage>, and the prompt file in .prumo/.tmp/ is "
-            "deleted on every path. A non-zero exit, a timeout, or a start error "
-            "is a failure: the machine does not advance."
-        ),
     ))
-    s.add_argument(
-        "--timeout", type=int, default=None, metavar="SECONDS",
-        help="Kill the worker after this many seconds (default: gate_timeout_sec, else 1800). A timeout is a failure.",
-    )
-    s = chain_json(sub.add_parser("gate", help="Run spec hash check, gates, and plugins."))
-    s = chain_json(sub.add_parser("seed", help=_trans_str("SEED", "SCAN") + "."))
-    s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("choose", help=_trans_str("CHOOSE_SCOPE", "PROTOTYPE") + "."))
-    s.add_argument("--option", required=True)
-    s.add_argument("--notes", default="")
-    s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("proto", help="PROTO_CHECK steering."))
-    s.add_argument("--action", required=True, choices=["refine", "pivot", "lock"])
-    s.add_argument("--variant", default="")
-    s.add_argument("--notes", default="")
+    s.add_argument("--timeout", type=int, default=None, metavar="SECONDS",
+                   help="Kill the worker after this many seconds (default: gate_timeout_sec, else 1800).")
+    chain_json(sub.add_parser("gate", help="Run spec hash check, gates, and plugins."))
+    s = chain_json(sub.add_parser("seed", help=_trans_str("SEED", "SPEC") + "."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("approve-spec", help=_trans_str("SPEC_APPROVAL", "BUILD") + "."))
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser(
-        "amend-spec",
-        help="Amend the frozen spec mid-build (re-freezes it; the bolt must gate and review again)."))
+    s = chain_json(sub.add_parser("amend-spec", help="Amend the frozen spec mid-build."))
     s.add_argument("--reason", default="", help="Why the frozen contract must change.")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("next-bolt", help=_trans_str("BOLT_CHECK", "BUILD") + " (next build pass)."))
+    s = chain_json(sub.add_parser("next-bolt", help=_trans_str("CHECK", "BUILD") + " (next build pass)."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("steer", help="Write human_feedback.md -> BUILD."))
     s.add_argument("--feedback", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("finish-build", help=_trans_str("BOLT_CHECK", "PUBLISH") + "."))
-    s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("confirm-deploy", help=_trans_str("DEPLOY_CONFIRM", "MEASURE") + "."))
-    s.add_argument("--tag", default="")
-    s.add_argument("--url", default="")
-    s.add_argument("--notes", default="")
-    s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("reset-breaker", help="Clear circuit breaker -> BUILD."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("close-loop", help="Archive loop and reset."))
+    s = chain_json(sub.add_parser("close-loop", help="Archive loop and reset or finish."))
     s.add_argument("--next", action="store_true")
-    s.add_argument("--candidate", default="")
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     sub.add_parser("doctor", help="Run health checks on the workspace.")
-    s = sub.add_parser(
-        "dashboard",
-        help="Serve a live HTML page tracking this loop (read-only).",
-        description=(
-            "Serve a read-only HTML page at localhost showing where the current "
-            "loop is: the stage path with the current stage marked, key facts, "
-            "the pending question with its purpose, and a decision log drawn "
-            "from the audit trail. The page re-renders from live files on every "
-            "load and auto-refreshes; nothing is ever written. Ctrl-C stops it."
-        ),
-    )
-    s.add_argument("--port", type=int, default=8765,
-                   help="Port to listen on (default 8765).")
-    s.add_argument("--host", default="127.0.0.1",
-                   help="Address to bind (default 127.0.0.1).")
-    s.add_argument("--no-open", dest="no_open", action="store_true",
-                   help="Do not open the browser automatically.")
-    sub.add_parser(
-        "gates",
-        help="Suggest lint/test/build gate commands for this repo (read-only).",
-        description=(
-            "Inspect the repository (package.json, go.mod, Cargo.toml, pyproject.toml, "
-            "Makefile, tests/) and print candidate gate commands to paste into "
-            ".prumo/config.json. Read-only: nothing is written. A stack that cannot be "
-            "detected yields blank commands, and a blank gate is 'not configured' (exit 4), "
-            "never a pass."
-        ),
-    )
-    s = chain_json(sub.add_parser(
-        "core", help="Validate the project core, or render core.md from core.json."))
-    s.add_argument("--check", action="store_true",
-                   help="Validate .prumo/core.json and .prumo/core.md (the default).")
-    s.add_argument("--init", action="store_true",
-                   help="Create .prumo/core.json from the template and print the questions to answer.")
-    s.add_argument("--render-md", dest="render_md", action="store_true",
-                   help="Stamp core.json approval metadata and deterministically render core.md.")
+    s = sub.add_parser("dashboard", help="Serve a live HTML page tracking this loop (read-only).")
+    s.add_argument("--port", type=int, default=8765, help="Port to listen on (default 8765).")
+    s.add_argument("--host", default="127.0.0.1", help="Address to bind (default 127.0.0.1).")
+    s.add_argument("--no-open", dest="no_open", action="store_true", help="Do not open the browser automatically.")
+    sub.add_parser("gates", help="Suggest lint/test/build gate commands for this repo (read-only).")
+    s = chain_json(sub.add_parser("core", help="Validate the project core, or render core.md from core.json."))
+    s.add_argument("--check", action="store_true", help="Validate .prumo/core.json and .prumo/core.md (the default).")
+    s.add_argument("--init", action="store_true", help="Create .prumo/core.json from the template.")
+    s.add_argument("--render-md", dest="render_md", action="store_true", help="Stamp approval and render core.md.")
     s.add_argument("--approved-by", default=None, dest="approved_by")
     return p
 
@@ -5814,19 +5061,14 @@ COMMANDS = {
     "run-worker": cmd_run_worker,
     "gate": cmd_gate,
     "seed": cmd_seed,
-    "choose": cmd_choose,
-    "proto": cmd_proto,
     "approve-spec": cmd_approve_spec,
     "amend-spec": cmd_amend_spec,
     "next-bolt": cmd_next_bolt,
     "steer": cmd_steer,
-    "finish-build": cmd_finish_build,
-    "confirm-deploy": cmd_confirm_deploy,
     "reset-breaker": cmd_reset_breaker,
     "close-loop": cmd_close_loop,
     "core": cmd_core,
 }
-
 
 def main(argv=None):
     global _ARGS
