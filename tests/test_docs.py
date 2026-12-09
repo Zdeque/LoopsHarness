@@ -1,11 +1,9 @@
-"""Docs consistency tests: README coverage, frontmatter, template coherence.
+"""Docs consistency tests for the Prumo 2.0 surface.
 
-The purpose of this suite is that the documentation never lies: every command,
-exit code and feature the README names must exist in the code, templates must
-cross-reference each other correctly, and the guidance layer (AGENTS.md template,
-SKILL.md) must agree with itself. Assertions target invariants, not exact
-document structure — the README may be rewritten freely as long as it stays
-consistent with the machine.
+The documentation must not lie: README tables match the implemented CLI, the
+three shipped worker profiles are coherent, artifact templates cross-reference
+the v2 contract, and the orchestration guidance uses the same machine the core
+implements.
 """
 
 import importlib.util
@@ -28,6 +26,13 @@ plug_spec = importlib.util.spec_from_file_location("web_visual", PLUGIN)
 web_visual = importlib.util.module_from_spec(plug_spec)
 plug_spec.loader.exec_module(web_visual)
 
+V1_ARTIFACTS = {
+    "01_sinais.md", "02_prototype_log.md", "03_intent.md", "04_spec.md",
+    "05_evidence.md", "06_review.md", "07_release.md", "08_medicoes.md",
+    "09_next_loop.md",
+}
+V1_PROFILES = {"prumo-scanner", "prumo-prototyper", "prumo-publisher", "prumo-analyst"}
+
 
 def _readme_section(text, heading):
     """Extract the body of a `## heading` section up to the next `## ` heading."""
@@ -40,31 +45,42 @@ def _readme_section(text, heading):
     return text[start:end]
 
 
+def _parse_frontmatter(path):
+    text = path.read_text(encoding="utf-8")
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not m:
+        raise AssertionError(f"{path} lacks frontmatter")
+    data = {}
+    current_key = None
+    for line in m.group(1).split("\n"):
+        if re.match(r"^\s+- ", line) and current_key:
+            data.setdefault(current_key, []).append(line.strip()[2:])
+        elif ":" in line:
+            key, _, val = line.partition(":")
+            key = key.strip()
+            val = val.strip()
+            current_key = key
+            data[key] = val if val else []
+    return data
+
+
 class TestReadmeCoverage(unittest.TestCase):
-    def test_every_command_in_readme(self):
-        commands = ["init", "status", "next", "advance", "gate", "seed", "choose",
-                    "proto", "approve-spec", "amend-spec", "next-bolt", "steer",
-                    "finish-build", "confirm-deploy", "reset-breaker", "close-loop",
-                    "rework", "run-worker", "gates", "dashboard", "doctor", "core"]
-        for cmd in commands:
+    def test_every_implemented_command_is_named(self):
+        for cmd in sorted(prumo_core.COMMANDS):
             self.assertIn(cmd, README, f"command '{cmd}' missing from README")
 
     def test_command_reference_table_matches_cli(self):
-        """The command reference table must document exactly the commands the CLI
-        implements — no missing commands, no phantom ones."""
+        """The command reference table documents exactly the implemented commands."""
         section = _readme_section(README, "Command reference")
         self.assertTrue(section, "README has no 'Command reference' section")
         documented = set()
         for line in section.splitlines():
             if not line.startswith("|") or "---" in line or "Command" in line:
                 continue
-            # split on unescaped pipes only — command rows may contain `\|`
-            # inside backticks (e.g. `proto --action refine\|pivot\|lock`)
             cells = re.split(r"(?<!\\)\|", line)
             if len(cells) < 2:
                 continue
-            first_cell = cells[1]
-            for span in re.findall(r"`([^`]+)`", first_cell):
+            for span in re.findall(r"`([^`]+)`", cells[1]):
                 token = span.split()[0].strip() if span.split() else ""
                 if token:
                     documented.add(token)
@@ -74,6 +90,7 @@ class TestReadmeCoverage(unittest.TestCase):
             f"README/CLI mismatch: undocumented {implemented - documented}, "
             f"phantom {documented - implemented}",
         )
+        self.assertEqual(len(implemented), 19)
 
     def test_every_exit_code_in_readme(self):
         for code, name in [(0, "success"), (1, "validation"), (2, "spec tamper"),
@@ -82,7 +99,6 @@ class TestReadmeCoverage(unittest.TestCase):
             self.assertIn(name.split()[0].lower(), README.lower())
 
     def test_exit_code_table_matches_constants(self):
-        """Every exit code the CLI can return is documented in the table."""
         section = _readme_section(README, "Exit codes")
         self.assertTrue(section, "README has no 'Exit codes' section")
         documented = set()
@@ -97,22 +113,21 @@ class TestReadmeCoverage(unittest.TestCase):
         self.assertEqual(documented, implemented,
                          f"documented {documented} != implemented {implemented}")
 
-    def test_readme_mentions_key_features(self):
-        for needle in ["next --json", "rework", "--approved-by", "PRUMO_APPROVER",
-                       "doctor", "bolt_base", "timeout", "devin_guard",
-                       "core.md", "worker_constraints", "{python}"]:
+    def test_readme_mentions_key_v2_features(self):
+        for needle in [
+            "next --json", "rework", "--approved-by", "PRUMO_APPROVER",
+            "doctor", "bolt_base", "timeout", "devin_guard", "core.md",
+            "worker_constraints", "{python}", "CHECK", "next-bolt",
+            "close-loop", "drop", "01_spec.md", "Commit between bolts",
+        ]:
             self.assertIn(needle, README, f"'{needle}' missing from README")
 
-    def test_readme_documents_the_core(self):
-        """The philosophy-first README must explain the innermost ring and the
-        three strict roles — the concepts every other doc references."""
+    def test_readme_documents_the_core_and_roles(self):
         self.assertIn("core", README.lower())
         for needle in ("orchestrator", "worker", "human"):
             self.assertIn(needle, README.lower(), f"role '{needle}' unexplained in README")
 
     def test_readme_install_instructions_match_package(self):
-        """The quick-start invocation must match the packaged CLI: the pyproject
-        script is `prumo` and the installer accepts the documented form."""
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'^name\s*=\s*"([^"]+)"', pyproject, re.M)
         self.assertIsNotNone(m, "pyproject lacks project name")
@@ -122,13 +137,13 @@ class TestReadmeCoverage(unittest.TestCase):
         self.assertIn("prumo install", README,
                       "README must document the `prumo install <target>` invocation")
 
-    def test_no_stale_references(self):
-        """Nothing the product-only cleanup removed may still be referenced."""
-        for stale in ["devin_playbook", "mutation_check", "IMPLEMENTATION_SPEC"]:
+    def test_no_stale_product_or_v1_command_references(self):
+        for stale in ["devin_playbook", "mutation_check", "IMPLEMENTATION_SPEC",
+                      "core/prumo.py", "core/hooks/", "`choose`", "`proto`",
+                      "`finish-build`", "`confirm-deploy`"]:
             self.assertNotIn(stale, README, f"stale reference '{stale}' in README")
-        # the pre-packaging repo layout is gone; only the installed `.prumo/` paths exist
-        self.assertNotIn("core/prumo.py", README)
-        self.assertNotIn("core/hooks/", README)
+        for artifact in V1_ARTIFACTS:
+            self.assertNotIn(artifact, README, f"v1 artifact {artifact} still in README")
 
     def test_no_devin_playbook_anywhere(self):
         self.assertFalse((TEMPLATES / "devin_playbook.md").exists())
@@ -136,104 +151,94 @@ class TestReadmeCoverage(unittest.TestCase):
 
 
 class TestFrontmatter(unittest.TestCase):
-    def _parse_frontmatter(self, path):
-        text = path.read_text(encoding="utf-8")
-        m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
-        self.assertIsNotNone(m, f"{path} lacks frontmatter")
-        fm = m.group(1)
-        data = {}
-        current_key = None
-        for line in fm.split("\n"):
-            if re.match(r"^\s+- ", line) and current_key:
-                data.setdefault(current_key, []).append(line.strip()[2:])
-            elif ":" in line:
-                key, _, val = line.partition(":")
-                key = key.strip()
-                val = val.strip()
-                current_key = key
-                if val:
-                    data[key] = val
-                else:
-                    data[key] = []
-        return data
-
     def test_skill_frontmatter(self):
-        fm = self._parse_frontmatter(TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md")
+        fm = _parse_frontmatter(TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md")
         self.assertEqual(fm.get("name"), "prumo")
         self.assertIn("description", fm)
 
-    def test_agent_frontmatters(self):
-        valid_tools = {"read", "write", "edit", "grep", "glob", "exec", "webfetch"}
+    def test_exactly_the_three_v2_agent_profiles_exist(self):
         agents_dir = TEMPLATES / "devin" / "agents"
         files = sorted(agents_dir.glob("prumo-*.md"))
-        self.assertEqual(len(files), 7, f"expected 7 agent profiles, found {len(files)}")
-        for f in files:
-            fm = self._parse_frontmatter(f)
-            self.assertIn("name", fm, f"{f.name} lacks name")
+        self.assertEqual(
+            [f.name for f in files],
+            ["prumo-builder.md", "prumo-reviewer.md", "prumo-specifier.md"],
+        )
+        self.assertEqual({f.stem.replace("prumo-", "") for f in files},
+                         {"builder", "reviewer", "specifier"})
+        for stem in V1_PROFILES:
+            self.assertFalse((agents_dir / f"{stem}.md").exists(), f"removed profile {stem} still ships")
+
+    def test_agent_frontmatters_are_valid(self):
+        valid_tools = {"read", "write", "edit", "grep", "glob", "exec", "webfetch"}
+        agents_dir = TEMPLATES / "devin" / "agents"
+        for f in sorted(agents_dir.glob("prumo-*.md")):
+            fm = _parse_frontmatter(f)
+            self.assertEqual(fm.get("name"), f.stem, f"{f.name}: name mismatch")
             self.assertIn("description", fm, f"{f.name} lacks description")
             tools = fm.get("allowed-tools", [])
-            if tools:
-                bad = [t for t in tools if t not in valid_tools]
-                self.assertEqual(bad, [], f"{f.name}: invalid tool names {bad}")
+            self.assertTrue(tools, f"{f.name} lacks allowed-tools")
+            bad = [t for t in tools if t not in valid_tools]
+            self.assertEqual(bad, [], f"{f.name}: invalid tool names {bad}")
 
-    def test_agent_names_match_files(self):
-        agents_dir = TEMPLATES / "devin" / "agents"
-        for f in sorted(agents_dir.glob("prumo-*.md")):
-            fm = self._parse_frontmatter(f)
-            self.assertEqual(fm["name"], f.stem, f"{f.name}: name mismatch")
-
-    def test_worker_roles_covered(self):
-        roles = {"scanner", "prototyper", "specifier", "builder", "reviewer", "publisher", "analyst"}
-        agents_dir = TEMPLATES / "devin" / "agents"
-        present = {f.stem.replace("prumo-", "") for f in agents_dir.glob("prumo-*.md")}
-        self.assertEqual(roles, present)
-
-    def test_profiles_mention_worker_mode(self):
-        agents_dir = TEMPLATES / "devin" / "agents"
-        for f in sorted(agents_dir.glob("prumo-*.md")):
-            text = f.read_text(encoding="utf-8")
-            self.assertIn("PRUMO_MODE=worker", text, f"{f.name} lacks the PRUMO_MODE=worker instruction")
-
-    def test_profiles_carry_the_north_star(self):
-        """Every worker profile must tell the worker its task carries the Project
-        North Star block — the core reaches workers as injected context, not as a
-        file it opens itself. The section must also keep the two boundaries: the
-        block grants no file access, and the worker never edits the core."""
+    def test_profiles_mention_worker_mode_and_the_north_star(self):
         agents_dir = TEMPLATES / "devin" / "agents"
         for f in sorted(agents_dir.glob("prumo-*.md")):
             text = f.read_text(encoding="utf-8")
             flat = re.sub(r"\s+", " ", text)
-            self.assertIn("Project North Star", flat,
-                          f"{f.name} never mentions the Project North Star block")
-            self.assertIn("Your task opens with", flat,
-                          f"{f.name} does not say the task carries the block")
-            self.assertIn("context", flat,
-                          f"{f.name} does not say what the block is")
-            self.assertIn("file-access grant", flat,
-                          f"{f.name} does not say the block grants no file access")
-            self.assertIn("never edit the core", flat,
-                          f"{f.name} does not forbid editing the core")
-            # the North Star is described, never a file the worker opens itself
-            self.assertNotIn("read `.prumo/core.md`", flat,
-                             f"{f.name} still tells the worker to read the core files as input")
+            self.assertIn("PRUMO_MODE=worker", text, f"{f.name} lacks the worker-mode instruction")
+            self.assertIn("Project North Star", flat)
+            self.assertIn("Your task opens with", flat)
+            self.assertIn("context", flat)
+            self.assertIn("file-access grant", flat)
+            self.assertIn("never edit the core", flat)
+            self.assertNotIn("read `.prumo/core.md`", flat)
+
+    def test_profile_stage_boundaries_are_v2(self):
+        agents_dir = TEMPLATES / "devin" / "agents"
+        specifier = (agents_dir / "prumo-specifier.md").read_text(encoding="utf-8")
+        builder = (agents_dir / "prumo-builder.md").read_text(encoding="utf-8")
+        reviewer = (agents_dir / "prumo-reviewer.md").read_text(encoding="utf-8")
+        self.assertIn("`.prumo/artifacts/00_seed.md`", specifier)
+        self.assertIn("`.prumo/artifacts/01_spec.md`", specifier)
+        self.assertIn("external references explicitly named by the seed", specifier)
+        self.assertIn("`.prumo/artifacts/bolts/bolt_XX.md`", builder)
+        self.assertIn("production code and tests", builder)
+        self.assertIn("`.prumo/artifacts/03_review.md`", reviewer)
+        self.assertIn("git diff", reviewer)
+        self.assertIn("untracked files", reviewer)
+        self.assertNotIn("03_intent.md", reviewer)
+        self.assertNotIn("04_spec.md", builder + reviewer + specifier)
+
+    def test_builder_profile_has_execution_but_specifier_does_not(self):
+        agents_dir = TEMPLATES / "devin" / "agents"
+        builder = _parse_frontmatter(agents_dir / "prumo-builder.md")
+        specifier = _parse_frontmatter(agents_dir / "prumo-specifier.md")
+        reviewer = _parse_frontmatter(agents_dir / "prumo-reviewer.md")
+        self.assertIn("exec", builder["allowed-tools"])
+        self.assertNotIn("exec", specifier["allowed-tools"])
+        self.assertIn("exec", reviewer["allowed-tools"],
+                      "the reviewer needs exec to inspect the git diff")
 
     def test_profiles_match_the_prompt_they_receive(self):
-        """The block every profile describes is the block dispatch_prompt injects:
-        same name, and it really is first in the prompt."""
-        # the heading the machine writes into every prompt
         self.assertIn("Project North Star", prumo_core.NORTH_STAR_HEADER)
-        agents_dir = TEMPLATES / "devin" / "agents"
-        for f in sorted(agents_dir.glob("prumo-*.md")):
-            text = f.read_text(encoding="utf-8")
-            self.assertIn("Project North Star", text,
-                          f"{f.name} names a block the machine does not inject")
         src = CORE_PY.read_text(encoding="utf-8")
-        # dispatch_prompt puts the block before the role line for every stage
         self.assertIn("north_star = build_north_star_block(ws)", src)
         self.assertIn("parts += [north_star, \"\"]", src)
 
 
 class TestTemplateCoherence(unittest.TestCase):
+    def test_exact_v2_artifact_templates_exist(self):
+        artifact_dir = TEMPLATES / "artifacts"
+        self.assertEqual(
+            sorted(p.name for p in artifact_dir.glob("*.md")),
+            sorted(prumo_core.ARTIFACT_FILES + ["bolt_template.md"]),
+        )
+        for name in V1_ARTIFACTS:
+            self.assertFalse((artifact_dir / name).exists(), f"v1 template {name} still ships")
+        for name in prumo_core.ARTIFACT_FILES:
+            self.assertTrue((artifact_dir / name).exists(), name)
+        self.assertTrue((artifact_dir / "bolt_template.md").exists())
+
     def test_templates_have_approved_by(self):
         for tpl_name, section, label in prumo_core.SIGNOFF_FIELDS:
             tpl = TEMPLATES / "artifacts" / tpl_name
@@ -250,13 +255,7 @@ class TestTemplateCoherence(unittest.TestCase):
                 for hook in entry.get("hooks", []):
                     self.assertIn("devin_guard.py", hook.get("command", ""))
 
-    # --- cross-references: templates must point at the sections that actually exist ---
-    # The seed template was renumbered when the core ring was added (problem §1->§2,
-    # audience §2->§3, constraints §4->§5, scanner questions §5->§6, success §6->§7).
-    # These tests pin the repaired references so they cannot silently drift again.
-
     def _seed_section_of(self, label):
-        """Return the `## N.` section number in 00_seed.md where `- **label:**` lives."""
         text = (TEMPLATES / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
         section = None
         for line in text.splitlines():
@@ -268,8 +267,6 @@ class TestTemplateCoherence(unittest.TestCase):
         return None
 
     def test_seed_required_fields_live_in_validated_sections(self):
-        """seed_missing_fields cites section numbers in its error displays; those
-        numbers must be where the labels actually live in the template."""
         expected = {
             "How this loop serves the core": 1,
             "Core Problem / Goal": 2,
@@ -280,8 +277,6 @@ class TestTemplateCoherence(unittest.TestCase):
             actual = self._seed_section_of(label)
             self.assertEqual(actual, sec,
                              f"'{label}' lives in section {actual}, validation cites section {sec}")
-        # The §4 requirement is enforced through Reference N lines rather than
-        # one scalar label; pin where those lines live as well.
         self.assertEqual(self._seed_section_of("Reference 1"), 4)
 
     def test_seed_validation_messages_cite_real_sections(self):
@@ -289,79 +284,79 @@ class TestTemplateCoherence(unittest.TestCase):
         missing = prumo_core.seed_missing_fields(text)
         self.assertTrue(missing, "pristine seed must report missing fields")
         for entry in missing:
-            # Scalar displays end exactly in '(§N)'; reference diagnostics use
-            # 'References (§4): <details>' because one section can produce
-            # several distinct errors.
             if entry.startswith("References ("):
                 m = re.match(r"^References \(§(\d+)\):", entry)
                 self.assertIsNotNone(m, f"unparseable reference display: {entry!r}")
-                self.assertEqual(int(m.group(1)), 4,
-                                 f"reference diagnostic cites wrong section: {entry!r}")
+                self.assertEqual(int(m.group(1)), 4)
                 continue
             m = re.fullmatch(r"(.*?) \(§(\d+)\)", entry)
             self.assertIsNotNone(m, f"unparseable missing-field display: {entry!r}")
             label, sec = m.group(1), int(m.group(2))
-            self.assertEqual(self._seed_section_of(label), sec,
-                             f"validation cites §{sec} for '{label}' but it lives in "
-                             f"§{self._seed_section_of(label)}")
+            self.assertEqual(self._seed_section_of(label), sec)
 
-    def test_sinais_references_current_seed_sections(self):
-        text = (TEMPLATES / "artifacts" / "01_sinais.md").read_text(encoding="utf-8")
-        # scanner questions live in seed §6, hard constraints in seed §5
-        self.assertIn("Section 6 of `00_seed.md`", text)
-        self.assertIn("Section 5 (Hard Constraints", text)
-        # stale pre-renumbering references must be gone
-        self.assertNotIn("Section 5 of `00_seed.md`", text,
-                         "questions reference must not point at the constraints section")
-        self.assertNotIn("Section 4 (Hard Constraints", text)
+    def test_seed_questions_are_for_the_specifier(self):
+        text = (TEMPLATES / "artifacts" / "00_seed.md").read_text(encoding="utf-8")
+        self.assertIn("Questions for the `specifier` Worker", text)
+        self.assertNotIn("scanner", text.lower())
 
-    def test_intent_references_current_success_section(self):
-        text = (TEMPLATES / "artifacts" / "03_intent.md").read_text(encoding="utf-8")
-        self.assertIn("Section 7 of `00_seed.md`", text)
-        self.assertNotIn("Section 6 of `00_seed.md`", text)
-
-    def test_next_loop_closure_enum_matches_machine(self):
-        """The closure enum in the template header must be the vocabulary
-        cmd_close_loop actually writes."""
-        text = (TEMPLATES / "artifacts" / "09_next_loop.md").read_text(encoding="utf-8")
-        status_line = next(ln for ln in text.splitlines() if "Closure Status" in ln)
-        self.assertIn("ARCHIVE_AND_STOP", status_line)
-        self.assertIn("START_NEXT_LOOP", status_line)
-        # stale enum values from before the alignment fix
-        self.assertNotIn("ARCHIVED_STOPPED", text)
-        self.assertNotIn("ARCHIVED_NEXT_LOOP", text)
-        # and the machine really writes those values (cmd_close_loop)
-        src = CORE_PY.read_text(encoding="utf-8")
-        self.assertIn('"ARCHIVE_AND_STOP"', src)
-        self.assertIn('"START_NEXT_LOOP"', src)
+    def test_spec_template_has_the_linted_v2_sections(self):
+        text = (TEMPLATES / "artifacts" / "01_spec.md").read_text(encoding="utf-8")
+        for heading in (
+            "## 1. Objective, Repo Baseline & Success Signal",
+            "## 2. Constraints & Explicit Exclusions",
+            "## 3. Binary Acceptance Criteria",
+            "## 4. Bolt Execution Plan",
+            "## 5. Architecture, Interfaces & Dependency Rules",
+            "## 6. Human Spec Freeze Sign-Off",
+            "## 7. Assumptions & Open Questions",
+        ):
+            self.assertIn(heading, text)
+        self.assertIn("Files Allowed to Create/Modify", text)
+        errors = prumo_core.lint_spec(text)
+        self.assertTrue(errors, "the pristine template must not be a valid frozen contract")
 
     def test_evidence_screenshot_examples_match_plugin_naming(self):
-        """05_evidence.md examples must use the plugin's real naming scheme:
-        {prefix}_{slug}_{w}x{h}_{scheme}.png"""
-        text = (TEMPLATES / "artifacts" / "05_evidence.md").read_text(encoding="utf-8")
-        # compute the real names for the plugin's default viewports of the root URL
+        text = (TEMPLATES / "artifacts" / "02_evidence.md").read_text(encoding="utf-8")
         slug = web_visual.slugify("/")
         for w, h in web_visual.parse_viewports("1440x900,390x844"):
             for scheme in ("light", "dark"):
                 expected = f"bolt_01_{slug}_{w}x{h}_{scheme}.png"
                 self.assertIn(expected, text,
                               f"evidence template lacks real plugin screenshot name {expected}")
-        # stale pre-fix names must be gone
         for stale in ("desktop_light", "desktop_dark", "mobile_light", "mobile_dark"):
-            self.assertNotIn(stale, text, f"stale screenshot example '{stale}' in template")
+            self.assertNotIn(stale, text)
 
-    # --- guidance layer: AGENTS.md template and SKILL.md must agree ----------------
+    def test_bolt_and_review_templates_use_the_v2_contract(self):
+        bolt = (TEMPLATES / "artifacts" / "bolt_template.md").read_text(encoding="utf-8")
+        review = (TEMPLATES / "artifacts" / "03_review.md").read_text(encoding="utf-8")
+        for text, name in ((bolt, "bolt_template.md"), (review, "03_review.md")):
+            self.assertIn("01_spec.md", text)
+            self.assertNotIn("04_spec.md", text)
+            self.assertNotIn("03_intent.md", text)
+        self.assertIn("SPEC_AMENDED", bolt)
+        self.assertIn("CLOSE_LOOP", bolt)
+        self.assertIn("DROP", bolt)
+        self.assertIn("STATUS: APPROVED", review)
+        self.assertIn("STATUS: BLOCKED", review)
+        self.assertIn("CHECK", review)
+        self.assertIn("Section 2", review)
+
+    def test_no_v1_artifact_names_in_any_template(self):
+        for path in sorted((TEMPLATES / "artifacts").glob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            for artifact in V1_ARTIFACTS:
+                if artifact == "02_evidence.md":
+                    continue
+                self.assertNotIn(artifact, text, f"{path.name} references v1 artifact {artifact}")
+
+    # --- guidance layer: AGENTS.md template and SKILL.md must agree ---------
 
     def test_skill_and_agents_agree_on_human_owned_exceptions(self):
-        """Both guidance documents state the same three human-owned exceptions to
-        the 'CLI is the only writer' rule: core.md+core.json, 00_seed.md, config.json."""
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
         skill = (TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md").read_text(encoding="utf-8")
         for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
-            # normalize whitespace: the phrase may wrap across lines in prose
             flat = re.sub(r"\s+", " ", text.lower())
-            self.assertIn("three exceptions", flat,
-                          f"{name} does not state three exceptions")
+            self.assertIn("three exceptions", flat)
             for fname in ("core.md", "core.json", "00_seed.md", "config.json"):
                 self.assertIn(fname, text, f"{name} does not name exception '{fname}'")
 
@@ -374,9 +369,6 @@ class TestTemplateCoherence(unittest.TestCase):
         self.assertIn("phase b", low)
 
     def test_guidance_keys_the_interview_to_the_machine_phase(self):
-        """Both guidance documents must read the phase from `next --json` instead
-        of guessing from whether core.md exists. The machine emits exactly two
-        values at SEED: CORE_INTERVIEW and SEED_INTERVIEW."""
         src = CORE_PY.read_text(encoding="utf-8")
         for value in ("CORE_INTERVIEW", "SEED_INTERVIEW"):
             self.assertIn(f'"{value}"', src, f"machine never emits phase {value}")
@@ -384,49 +376,34 @@ class TestTemplateCoherence(unittest.TestCase):
         skill = (TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md").read_text(encoding="utf-8")
         for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
             flat = re.sub(r"\s+", " ", text)
-            self.assertIn("phase", flat, f"{name} never mentions the phase")
+            self.assertIn("phase", flat)
             for value in ("CORE_INTERVIEW", "SEED_INTERVIEW"):
                 self.assertIn(value, flat, f"{name} does not name phase {value}")
-            self.assertIn("missing_core_fields", flat,
-                          f"{name} does not point at missing_core_fields")
-            self.assertIn("missing_fields", flat,
-                          f"{name} does not point at missing_fields")
-            # the old heuristic: decide Phase A by testing whether core.md exists
-            self.assertNotIn("core.md does not exist", flat,
-                             f"{name} still guesses the phase from core.md's existence")
-            self.assertNotIn("core.md doesn't exist", flat,
-                             f"{name} still guesses the phase from core.md's existence")
+            self.assertIn("missing_core_fields", flat)
+            self.assertIn("missing_fields", flat)
+            self.assertNotIn("core.md does not exist", flat)
+            self.assertNotIn("core.md doesn't exist", flat)
 
     def test_guidance_names_the_core_render_command(self):
-        """Phase A ends with the real command, not a hand edit of Approved By.
-        The command cited must be the one the CLI actually implements."""
         render = 'core --render-md --approved-by'
-        self.assertIn(render, prumo_core.CORE_RENDER_FIX,
-                      "the CLI's own fix command changed; guidance cites a stale one")
+        self.assertIn(render, prumo_core.CORE_RENDER_FIX)
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
         skill = (TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md").read_text(encoding="utf-8")
         for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
             flat = re.sub(r"\s+", " ", text)
             self.assertIn(render, flat, f"{name} never names the render command")
-            self.assertNotIn("Record their name in", flat,
-                             f"{name} still tells the orchestrator to hand-stamp Approved By")
+            self.assertNotIn("Record their name in", flat)
 
     def test_guidance_says_seed_is_gated_on_the_core(self):
-        """`seed` exits 1 without a valid core — the prose must say so, or the
-        interview reads as advice rather than as the gate."""
         src = CORE_PY.read_text(encoding="utf-8")
         self.assertIn("core_ok, core_errors = validate_core(ws)", src)
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
         skill = (TEMPLATES / "devin" / "skills" / "prumo" / "SKILL.md").read_text(encoding="utf-8")
         for text, name in ((agents, "AGENTS.md template"), (skill, "SKILL.md")):
             flat = re.sub(r"\s+", " ", text)
-            self.assertRegex(flat, r"seed`? exits? 1",
-                             f"{name} does not say seed exits 1 without a valid core")
+            self.assertRegex(flat, r"seed`? exits? 1")
 
     def test_agents_template_documents_the_core_ring(self):
-        """The managed AGENTS.md block must tell orchestrators about the core —
-        it reaches workers as injected North Star context, humans own it, and it
-        is archived with each loop."""
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
         flat = re.sub(r"\s+", " ", agents)
         self.assertIn("core.md", agents)
@@ -438,12 +415,14 @@ class TestTemplateCoherence(unittest.TestCase):
         self.assertIn("history/loop_XX", flat)
 
     def test_agents_mechanism_table_rows_are_true(self):
-        """Each new mechanisms-table row must name a mechanism that exists."""
         agents = (TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
         rows = {
             "Core gates the loop": ("seed", "exit 1"),
             "Workers never lose the target": ("Project North Star",),
             "Core is human-owned": ("devin_guard", "core --check"),
+            "Blind review stays blind": (".prumo/.sealed/",),
+            "Closing follows the contract": ("next-bolt", "close-loop"),
+            "Drop is recoverable first": ("archive", "patch", "manifest"),
         }
         src = CORE_PY.read_text(encoding="utf-8")
         for rule, needles in rows.items():
@@ -451,7 +430,6 @@ class TestTemplateCoherence(unittest.TestCase):
             self.assertTrue(line, f"mechanisms table lacks row '{rule}'")
             for needle in needles:
                 self.assertIn(needle, line, f"row '{rule}' does not mention '{needle}'")
-        # the mechanisms the rows claim exist in the machine
         self.assertIn("def validate_core(ws):", src)
         self.assertIn("def build_north_star_block(ws):", src)
         self.assertIn("def cmd_core(ws, args):", src)

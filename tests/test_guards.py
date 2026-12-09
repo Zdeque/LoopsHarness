@@ -2,6 +2,8 @@
 
 import json
 import re
+import shlex
+import sys
 import unittest
 
 from tests.test_prumo_flow import PrumoTestCase, load_state, write_state, write_state_polled

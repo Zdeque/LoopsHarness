@@ -1,15 +1,9 @@
-"""The dashboard: a live, read-only HTML page tracking the loop.
+"""The dashboard: a live, read-only HTML page tracking the v2 loop.
 
-Pins the contract that makes it safe to leave running in a tab:
-
-- it re-renders from live files on every request (no cache, no state);
-- a GET never mutates state.json, config.json or audit.json — it never
-  records a poll, never audits, leaves every file byte-identical;
-- the page shows where the loop is (stage path, current marked), the key
-  facts, the pending question with its purpose, what the loop is cutting
-  toward, and the decision log drawn from the audit trail;
-- everything user-authored is HTML-escaped;
-- a missing or corrupt state.json renders an explanatory page, not a 500.
+The page must re-render from live files on every request, never mutate the
+workspace, show the eight-stage path and current CHECK question honestly, and
+degrade to an explanatory page rather than a 500 when state is missing or
+corrupt.
 """
 
 import importlib.util
@@ -19,13 +13,12 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from pathlib import Path
 
-from tests.test_human_path import HumanPathFixture
+from tests.test_prumo_flow import PrumoTestCase
 
 
-class DashboardCase(HumanPathFixture, unittest.TestCase):
-    """The human-path workspace fixture, with dashboard-specific helpers."""
+class DashboardCase(PrumoTestCase):
+    """The cached v2 workspace fixture, with dashboard-specific helpers."""
 
     def load_core(self):
         spec = importlib.util.spec_from_file_location("prumo_dash", self.prumo_py)
@@ -37,70 +30,63 @@ class DashboardCase(HumanPathFixture, unittest.TestCase):
         mod = self.load_core()
         return mod._render_dashboard(mod.Workspace(str(self.target / ".prumo")))
 
-    def drive_to_choose_scope(self):
-        self.run_cmd("core", "--init")
-        core = json.loads((self.target / ".prumo" / "core.json").read_text(encoding="utf-8"))
-        core.update({
-            "project": "Demo", "about": "a demo", "solves": "a need",
-            "innermost_core": "the core",
-        })
-        core["inspirations"] = [
-            {"name": "n", "what": "w", "why": "y", "take": "t", "leave": "l"},
-        ]
-        core["anti_inspirations"] = [{"refuses": "r", "because": "b"}]
-        self.write(".prumo/core.json", json.dumps(core, indent=2))
-        self.run_cmd("core", "--render-md")
-        self.run_cmd("next")
-        self.fill_seed()
-        self.run_cmd("seed")
-        self.fill_sinais()
-        self.run_cmd("advance")
+    def drive_to_check(self, planned=1):
+        self.goto_check(planned=planned)
 
 
 class TestRender(DashboardCase):
 
     def test_page_shows_where_the_loop_is(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         page = self.render()
-        self.assertIn('<span class="chip human current">Choose scope</span>', page)
-        # stages before the current one are marked done
+        self.assertIn('<span class="chip human current">Check</span>', page)
         self.assertIn('<span class="chip human done">Seed</span>', page)
-        self.assertIn('<span class="chip worker done">Scan</span>', page)
+        self.assertIn('<span class="chip worker done">Spec</span>', page)
+        self.assertIn('<span class="chip human done">Spec approval</span>', page)
+        self.assertIn('<span class="chip worker done">Build</span>', page)
+        self.assertIn('<span class="chip gate done">Gate</span>', page)
+        self.assertIn('<span class="chip worker done">Review</span>', page)
         self.assertIn("Key facts", page)
-        self.assertIn("Choose scope (3/16)", page)
+        self.assertIn("Check (7/8)", page)
 
     def test_page_shows_the_question_with_its_purpose(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         page = self.render()
-        self.assertIn("Which scope serves it?", page)
+        self.assertIn("the planned build contract is complete. Close the run?", page)
         self.assertIn('class="purpose"', page)
-        self.assertIn("run 01 cuts toward: print a greeting from a CLI", page)
-        self.assertIn("Option A: Minimal hello CLI", page)
+        self.assertIn("run 01 cuts toward: Build a demo app.", page)
+        self.assertIn("Close and start the next run", page)
         self.assertIn("run: ", page)
+        self.assertIn("close-loop --next", page)
 
     def test_page_shows_what_the_loop_is_cutting_toward(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         page = self.render()
         self.assertIn("This run is cutting toward", page)
-        self.assertIn("print a greeting from a CLI", page)
+        self.assertIn("Build a demo app.", page)
 
     def test_page_shows_the_decision_log_newest_first(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         page = self.render()
         self.assertIn("How you got here", page)
-        self.assertIn("Seed approved — scanning begins", page)
+        self.assertIn("Seed approved — specification begins", page)
+        self.assertIn("Spec approved and frozen — build begins", page)
+        self.assertIn("Gate passed — review begins", page)
         self.assertIn("Worker output accepted", page)
-        # the seed decision row names the approver
-        self.assertIn("approved by: Ana Silva", page)
+        self.assertIn("approved by: Test Human", page)
+        self.assertLess(page.index("Gate passed — review begins"),
+                        page.index("Spec approved and frozen — build begins"),
+                        "newer decisions must render above older ones")
 
     def test_page_shows_the_pending_directive(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         page = self.render()
         self.assertIn("Pending", page)
-        self.assertIn("WAIT_HUMAN", page)
+        self.assertIn("Decision needed (WAIT_HUMAN)", page)
+        self.assertIn("close-loop --next", page)
 
     def test_breaker_state_is_shown_loudly(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         state_path = self.target / ".prumo" / "state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["circuit_broken"] = True
@@ -110,7 +96,7 @@ class TestRender(DashboardCase):
         self.assertIn("The circuit breaker tripped.", page)
 
     def test_done_state_is_shown(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         state_path = self.target / ".prumo" / "state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["stage"] = "DONE"
@@ -119,12 +105,12 @@ class TestRender(DashboardCase):
         self.assertIn("run complete", page)
 
     def test_user_content_is_escaped(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         seed = self.target / ".prumo" / "artifacts" / "00_seed.md"
         seed.write_text(
             seed.read_text(encoding="utf-8").replace(
-                "print a greeting from a CLI",
-                "print <script>alert(1)</script> from a CLI"),
+                "Build a demo app.",
+                "Build <script>alert(1)</script> app."),
             encoding="utf-8",
         )
         page = self.render()
@@ -174,17 +160,17 @@ class TestServer(DashboardCase):
         }
 
     def test_gets_serve_the_live_page(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         url = self.serve()
         status, headers, body = self.get(url)
         self.assertEqual(status, 200)
         self.assertTrue(headers.get("Content-Type", "").startswith("text/html"))
         self.assertEqual(headers.get("Cache-Control"), "no-store")
-        self.assertIn('<span class="chip human current">Choose scope</span>', body)
-        self.assertIn("Which scope serves it?", body)
+        self.assertIn('<span class="chip human current">Check</span>', body)
+        self.assertIn("the planned build contract is complete", body)
 
     def test_gets_never_mutate_the_workspace(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check()
         url = self.serve()
         before = self.snapshot()
         for _ in range(3):
@@ -201,16 +187,15 @@ class TestServer(DashboardCase):
         cm.exception.close()
 
     def test_the_page_tracks_a_transition(self):
-        self.drive_to_choose_scope()
+        self.drive_to_check(planned=2)
         url = self.serve()
         _, _, body1 = self.get(url)
-        self.assertIn('<span class="chip human current">Choose scope</span>', body1)
-        # the human decides; the next render reflects it without a restart
-        self.run_cmd("next")
-        self.run_cmd("choose", "--option", "A")
+        self.assertIn('<span class="chip human current">Check</span>', body1)
+        self.commit_all("bolt1")
+        self.must_mutate("next-bolt")
         _, _, body2 = self.get(url)
-        self.assertIn('<span class="chip worker current">Prototype</span>', body2)
-        self.assertIn("DISPATCH_WORKER", body2)
+        self.assertIn('<span class="chip worker current">Build</span>', body2)
+        self.assertIn("Worker needed (DISPATCH_WORKER)", body2)
 
 
 if __name__ == "__main__":

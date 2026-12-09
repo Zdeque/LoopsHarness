@@ -1,37 +1,40 @@
-"""`doctor` coverage gaps (Sessions 6-12).
+"""`doctor` coverage for the Prumo 2.0 workspace surface.
 
-`tests/test_guards.py::TestDoctor` already covers the healthy workspace, the
-agents markers (both/one/absent), plugins (blank/enabled/disabled/configured),
-blank gates, worker-mode tolerance and the core WARN/PASS/FAIL paths.
-
-What it did not cover: the remaining checks' non-PASS paths (audit chain,
-templates, style_guide, spec_hash, approvers, scope_check) and the seal check's
-three verdicts. Those live here.
+`tests/test_guards.py::TestDoctor` covers the healthy workspace and the simple
+PASS paths. This suite pins the non-PASS paths and the v2-specific details:
+`01_spec.md`, physical blind-review sealing of `02_evidence.md`/bolt records,
+CHECK questions, and the audit chain.
 """
 
 import json
 import re
 import unittest
 
-from tests.test_prumo_flow import PrumoTestCase, load_state, write_state
+from tests.test_prumo_flow import PrumoTestCase, load_state, write_state_polled
 
 
 class DoctorCase(PrumoTestCase):
 
     @staticmethod
-    def status_of(output, check):
-        for ln in output.splitlines():
-            m = re.match(r"^(PASS|WARN|FAIL)\s\s" + re.escape(check) + r":", ln)
-            if m:
-                return m.group(1)
-        return None
+    def lines_of(output, check):
+        return [
+            ln for ln in output.splitlines()
+            if re.match(r"^(PASS|WARN|FAIL)\s\s" + re.escape(check) + r":", ln)
+        ]
 
-    @staticmethod
-    def line_of(output, check):
-        for ln in output.splitlines():
-            if re.match(r"^(PASS|WARN|FAIL)\s\s" + re.escape(check) + r":", ln):
-                return ln
-        return ""
+    @classmethod
+    def status_of(cls, output, check):
+        lines = cls.lines_of(output, check)
+        if not lines:
+            return None
+        # Doctor may print a chain-local verdict and then a stricter workspace
+        # verdict for the same check; the later line is the effective one.
+        return re.match(r"^(PASS|WARN|FAIL)", lines[-1]).group(1)
+
+    @classmethod
+    def line_of(cls, output, check):
+        lines = cls.lines_of(output, check)
+        return lines[-1] if lines else ""
 
     def doctor(self):
         return self.run_cmd("doctor")
@@ -48,23 +51,25 @@ class DoctorCase(PrumoTestCase):
 
 class TestDoctorAuditChain(DoctorCase):
 
-    def test_no_audit_log_passes(self):
-        # `install` itself audits, so a fresh workspace has a chain already;
-        # removing the file is the "nothing recorded yet" state.
+    def test_missing_audit_log_fails_after_install(self):
+        # Installation itself writes INIT. Removing audit.log is therefore not
+        # a pristine "nothing recorded yet" state; it is loss of evidence.
         (self.target / ".prumo" / "audit.log").unlink()
         r = self.doctor()
-        self.assertEqual(self.status_of(r.stdout, "audit"), "PASS", r.stdout)
-        self.assertIn("no audit log yet", r.stdout)
+        self.assertEqual(self.status_of(r.stdout, "audit"), "FAIL", r.stdout)
+        self.assertIn("missing although state has advanced", r.stdout)
+        self.assertEqual(r.returncode, 1)
 
-    def test_empty_audit_log_passes(self):
+    def test_empty_audit_log_fails_after_install(self):
         (self.target / ".prumo" / "audit.log").write_text("", encoding="utf-8")
         r = self.doctor()
-        self.assertEqual(self.status_of(r.stdout, "audit"), "PASS", r.stdout)
-        self.assertIn("empty audit log", r.stdout)
+        self.assertEqual(self.status_of(r.stdout, "audit"), "FAIL", r.stdout)
+        self.assertIn("empty although state has advanced", r.stdout)
+        self.assertEqual(r.returncode, 1)
 
     def test_legacy_unhashed_line_warns(self):
         (self.target / ".prumo" / "audit.log").write_text(
-            "2026-01-01T00:00:00Z | TRANSITION | to=SCAN\n", encoding="utf-8")
+            "2026-01-01T00:00:00Z | TRANSITION | to=SPEC\n", encoding="utf-8")
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "audit"), "WARN", r.stdout)
         self.assertIn("legacy entry", r.stdout)
@@ -83,10 +88,8 @@ class TestDoctorAuditChain(DoctorCase):
         self.must("next")
         self.must("seed")
         log = self.target / ".prumo" / "audit.log"
-        text = log.read_text(encoding="utf-8")
-        lines = [ln for ln in text.splitlines() if ln.strip()]
+        lines = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertTrue(lines, "the seed transition must have written an audit line")
-        # rewrite one line's content without re-chaining: the hash no longer matches
         self.assertRegex(lines[0], r"\| h=[0-9a-f]+$")
         lines[0] = lines[0].replace(" | INIT | ", " | INIT_FORGED | ", 1)
         self.assertIn("INIT_FORGED", lines[0], "test setup: the audit line shape changed")
@@ -99,16 +102,15 @@ class TestDoctorAuditChain(DoctorCase):
 class TestDoctorTemplates(DoctorCase):
 
     def test_missing_artifact_template_fails(self):
-        tpl = self.target / ".prumo" / "templates" / "artifacts" / "03_intent.md"
+        tpl = self.target / ".prumo" / "templates" / "artifacts" / "01_spec.md"
         tpl.unlink()
         r = self.doctor()
-        self.assertEqual(self.status_of(r.stdout, "templates"), "FAIL", r.stdout)
-        self.assertIn("03_intent.md", r.stdout)
+        fails = [ln for ln in r.stdout.splitlines()
+                 if ln.startswith("FAIL  templates:") and "01_spec.md" in ln]
+        self.assertTrue(fails, r.stdout)
         self.assertEqual(r.returncode, 1)
 
     def test_missing_bolt_template_fails(self):
-        # two `templates:` lines are printed; the first is the artifact list,
-        # so look for the FAIL specifically rather than the first match
         (self.target / ".prumo" / "templates" / "bolt_template.md").unlink()
         r = self.doctor()
         fails = [ln for ln in r.stdout.splitlines()
@@ -126,6 +128,9 @@ class TestDoctorTemplates(DoctorCase):
 
 class TestDoctorSpecHash(DoctorCase):
 
+    def spec_path(self):
+        return self.target / ".prumo" / "artifacts" / "01_spec.md"
+
     def test_matching_digest_passes(self):
         self.goto_build()
         r = self.doctor()
@@ -133,7 +138,7 @@ class TestDoctorSpecHash(DoctorCase):
 
     def test_tampered_spec_fails(self):
         self.goto_build()
-        spec = self.target / ".prumo" / "artifacts" / "04_spec.md"
+        spec = self.spec_path()
         spec.write_text(spec.read_text(encoding="utf-8") + "\nsilent edit\n",
                         encoding="utf-8")
         r = self.doctor()
@@ -143,7 +148,7 @@ class TestDoctorSpecHash(DoctorCase):
 
     def test_missing_spec_file_fails(self):
         self.goto_build()
-        (self.target / ".prumo" / "artifacts" / "04_spec.md").unlink()
+        self.spec_path().unlink()
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "spec_hash"), "FAIL", r.stdout)
         self.assertIn("not found", r.stdout)
@@ -222,21 +227,20 @@ class TestDoctorSeal(DoctorCase):
         self.goto_build()
         self.must_mutate("gate")
         sealed_dir = self.target / ".prumo" / ".sealed"
-        (sealed_dir / "05_evidence.md").unlink()
+        (sealed_dir / "02_evidence.md").unlink()
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "seal"), "WARN", r.stdout)
         self.assertIn("sealed copy missing", r.stdout)
 
     def test_seal_that_outlived_its_review_warns(self):
-        from tests.test_prumo_flow import write_state_polled
         self.goto_build()
         self.must_mutate("gate")
         state = load_state(self.target)
-        state["stage"] = "BOLT_CHECK"
+        state["stage"] = "CHECK"
         write_state_polled(self.target, state)
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "seal"), "WARN", r.stdout)
-        self.assertIn("still sealed in stage BOLT_CHECK", r.stdout)
+        self.assertIn("still sealed in stage CHECK", r.stdout)
 
 
 class TestDoctorCoreDetail(DoctorCase):
@@ -280,26 +284,26 @@ class TestDoctorTotality(DoctorCase):
 
 
 class TestDoctorQuestionGate(DoctorCase):
-    """doctor verifies the checkpoint question is a real gate: a question
-    with only one answer is already responded, so a question that is not
-    a real fork is a state-machine bug, not user error."""
+    """doctor verifies that machine questions are real gates, not one-answer theater."""
 
     def test_fresh_workspace_question_is_a_real_gate(self):
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "question"), "PASS", r.stdout)
         self.assertIn("a real fork (2 options) at SEED", r.stdout)
 
-    def test_defect_report_at_choose_scope_is_still_a_clean_gate(self):
-        # A scan without parseable options is a defect report: one remedy,
-        # honestly presented — not a fabricated choice.
-        (self.target / ".prumo" / "artifacts" / "01_sinais.md").write_text(
-            "# Signals\n\n## 4. Scope Candidates\n", encoding="utf-8")
-        state = load_state(self.target)
-        state["stage"] = "CHOOSE_SCOPE"
-        write_state(self.target, state)
+    def test_mid_plan_check_question_is_a_four_option_gate(self):
+        self.goto_check(planned=2)
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "question"), "PASS", r.stdout)
-        self.assertIn("a defect report with one remedy at CHOOSE_SCOPE", r.stdout)
+        self.assertIn("a real fork (4 options) at CHECK", r.stdout)
+
+    def test_broken_frozen_contract_is_a_defect_report_at_check(self):
+        self.goto_check(planned=1)
+        spec = self.target / ".prumo" / "artifacts" / "01_spec.md"
+        spec.write_text(spec.read_text(encoding="utf-8") + "\nsilent edit\n", encoding="utf-8")
+        r = self.doctor()
+        self.assertEqual(self.status_of(r.stdout, "question"), "PASS", r.stdout)
+        self.assertIn("a defect report with one remedy at CHECK", r.stdout)
 
 
 if __name__ == "__main__":
