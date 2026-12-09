@@ -21,7 +21,7 @@
     },
     "scope_check": {
       "type": "boolean",
-      "description": "When true, gate enforces that each bolt only touches the files listed in 04_spec.md Section 4. Requires a git repository with at least one commit."
+      "description": "When true, gate enforces that each bolt only touches the files listed in 01_spec.md Section 4. Requires a git repository with at least one commit."
     },
     "approvers": {
       "type": "array",
