@@ -555,6 +555,16 @@ def lint_spec(text):
         if not bolt_starts:
             errors.append("Section 4 must have at least 1 bolt heading")
         else:
+            bolt_numbers = [
+                int(bolt_heading_re.match(ln).group(1))
+                for ln in s4_lines
+                if bolt_heading_re.match(ln)
+            ]
+            if bolt_numbers != list(range(1, len(bolt_numbers) + 1)):
+                errors.append(
+                    "Section 4 bolt headings must be numbered sequentially "
+                    "starting at Bolt 01"
+                )
             for bi, start in enumerate(bolt_starts):
                 end = bolt_starts[bi + 1] if bi + 1 < len(bolt_starts) else len(s4_lines)
                 block = s4_lines[start:end]
@@ -2125,11 +2135,14 @@ def cmd_status(ws, args):
     path = " -> ".join(
         f"[{stage_label(s)}]" if s == stage else stage_label(s) for s in STAGE_ORDER
     )
+    planned = frozen_planned_bolt_count(ws, state)
+    bolt_display = (f"{state['bolt']:02d} of {planned:02d}" if planned
+                    else f"{state['bolt']:02d}")
     rows = [
         ("Run", f"{state['loop']:02d}"),
         ("Stage", f"{stage_label(stage)} ({stage})" if stage_label(stage) != stage else stage),
         ("Path", path),
-        ("Build pass", f"{state['bolt']:02d}"),
+        ("Build pass", bolt_display),
         ("Attempt", f"{state['retries'] + 1} of {cfg.get('max_retries', 0) + 1}"),
         ("Breaker", "TRIPPED" if state["circuit_broken"] else "ok"),
         ("Spec hash", short_hash),
@@ -2346,7 +2359,8 @@ def cmd_doctor(ws, args):
             line("WARN", "audit", "audit log is empty")
             warns.append("audit")
 
-    # 9. spec_hash matches digest
+    # 9. spec_hash matches digest while a contract is live; terminal DONE has
+    # none because close-loop deliberately clears the frozen-contract state.
     if state is not None and state.get("spec_hash"):
         spec_path = ws.artifact("01_spec.md")
         if spec_path.exists():
@@ -2359,6 +2373,8 @@ def cmd_doctor(ws, args):
         else:
             line("FAIL", "spec_hash", "01_spec.md not found")
             fails.append("spec_hash")
+    elif state is not None and state.get("stage") == "DONE":
+        line("PASS", "spec_hash", "cleared for terminal DONE")
 
     # 10. approvers are non-AI-looking
     if cfg is not None:
@@ -2625,6 +2641,57 @@ def count_bolt_headings(text):
     return sum(1 for ln in sec if re.match(r"^###\s+`?Bolt\s+0*\d+", ln))
 
 
+def planned_bolt_count(ws):
+    """The number of planned bolt headings in the live frozen spec, or 0."""
+    spec_path = ws.artifact("01_spec.md")
+    try:
+        text = spec_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return 0
+    return count_bolt_headings(text)
+
+
+def frozen_planned_bolt_count(ws, state):
+    """Planned bolt count when a contract is frozen, else 0."""
+    if not state.get("spec_hash"):
+        return 0
+    return planned_bolt_count(ws)
+
+
+def _planned_contract_problem(ws, state):
+    """Return (problem, planned_bolts) for the frozen bolt execution contract."""
+    spec_path = ws.artifact("01_spec.md")
+    if not spec_path.exists():
+        return "01_spec.md not found, so the planned build contract cannot be verified", 0
+    try:
+        text = spec_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"01_spec.md cannot be read ({exc}), so the planned build contract cannot be verified", 0
+    stored = state.get("spec_hash", "")
+    if not stored:
+        return "state.json has no frozen spec_hash, so the planned build contract cannot be verified", 0
+    actual = spec_digest_text(text)
+    if actual != stored:
+        return (
+            "01_spec.md digest mismatch "
+            f"(state={stored[:12]}..., actual={actual[:12]}...); "
+            "restore the frozen bytes or correct the contract through amend-spec",
+            0,
+        )
+    planned = count_bolt_headings(text)
+    if planned < 1:
+        return "01_spec.md has no bolt headings in Section 4, so there is no planned build contract", 0
+    return "", planned
+
+
+def _require_planned_contract(ws, state, command):
+    """Validate the frozen planned contract for a CHECK lifecycle command."""
+    problem, planned = _planned_contract_problem(ws, state)
+    if problem:
+        die(f"{command}: {problem}", EXIT_FAIL)
+    return planned
+
+
 def _cmd_str(sub, extra=""):
     """Build a full command string with py_launcher and the {approver} placeholder."""
     base = f"{py_launcher()} .prumo/prumo.py {sub}"
@@ -2721,6 +2788,10 @@ def _check_question_gate(q, purpose_required=False):
             violations.append(
                 f"{len(opts)} option(s): a question with only one answer is "
                 "already responded — collapse the checkpoint, do not ask it"
+            )
+        if len(opts) > 4:
+            violations.append(
+                f"{len(opts)} options: a human checkpoint may offer at most 4"
             )
         if len(rec) != 1:
             violations.append(f"{len(rec)} recommended options (expected exactly 1)")
@@ -2823,13 +2894,26 @@ def compute_question(ws, state, cfg):
                 "notes_flag": "--notes"}, artifacts
 
     if stage == "CHECK":
+        art("01_spec.md")
         art("02_evidence.md")
         art("03_review.md")
-        planned = 0
-        spec_path = ws.artifact("01_spec.md")
-        if spec_path.exists():
-            planned = count_bolt_headings(spec_path.read_text(encoding="utf-8"))
-        more = state["bolt"] < planned if planned else False
+        problem, planned = _planned_contract_problem(ws, state)
+        if problem:
+            return {
+                "text": "The planned build contract cannot be verified: "
+                        f"{problem}. Repair it before advancing or closing.",
+                "purpose": _question_purpose(ws, state),
+                "defect": problem,
+                "options": [
+                    _opt("Repair the frozen contract", True,
+                         "Restore the frozen 01_spec.md bytes, or correct the contract "
+                         "and re-freeze it with amend-spec.",
+                         _cmd_str("amend-spec --reason \"{feedback}\" --approved-by {approver}")),
+                ],
+                "notes_flag": "--feedback",
+            }, artifacts
+
+        more = state["bolt"] < planned
         if more:
             remaining = planned - state["bolt"]
             text = (f"Build pass {state['bolt']:02d} passed gate and review; "
@@ -2902,6 +2986,7 @@ def _payload_context(ws, state, cfg):
         "stage_index": stage_index,
         "stage_total": len(STAGE_ORDER),
         "bolt": state.get("bolt"),
+        "planned_bolts": frozen_planned_bolt_count(ws, state),
         "retries": state.get("retries"),
         "max_retries": cfg.get("max_retries"),
         "circuit_broken": bool(state.get("circuit_broken")),
@@ -3382,7 +3467,7 @@ def cmd_approve_spec(ws, args):
     emit_chained(ws, state, cfg, _trans_str("SPEC_APPROVAL", "BUILD", f"spec_hash={digest[:12]}..."))
 
 
-AMEND_SPEC_STAGES = {"BUILD", "CHECK"}
+AMEND_SPEC_STAGES = {"BUILD", "CHECK", "GATE"}
 
 
 def cmd_amend_spec(ws, args):
@@ -3400,7 +3485,8 @@ def cmd_amend_spec(ws, args):
     state = load_state(ws)
     # 2. State the orchestrator has not observed is not a basis for a contract.
     require_fresh_poll(ws, state)
-    # 3. Only while a bolt is under way (BUILD) or right after one was accepted
+    # 3. Only while a bolt is under way (BUILD), at the deterministic gate
+    #    (GATE, the SPEC_TAMPER recovery path), or right after one was accepted
     #    (CHECK, where the amendment binds the *next* bolt).
     require_stage(state, AMEND_SPEC_STAGES, "amend-spec")
     cfg = load_config(ws)
@@ -3777,6 +3863,39 @@ def _git_head(ws):
     except OSError:
         pass
     return ""
+
+
+def _git_dirty_non_prumo_paths(ws):
+    """Tracked or untracked dirty paths outside .prumo/, or None when unknown."""
+    if not _git_head(ws):
+        return None
+    try:
+        r = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=ws.repo_root, capture_output=True, text=True,
+        )
+    except OSError:
+        return None
+    if r.returncode != 0:
+        return None
+    dirty = set()
+    entries = r.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2]
+        paths = [entry[3:]]
+        if "R" in xy or "C" in xy:
+            if i < len(entries):
+                paths.append(entries[i])
+                i += 1
+        for path in paths:
+            if path and path != ".prumo" and not path.startswith(".prumo/"):
+                dirty.add(path)
+    return sorted(dirty)
 
 
 def _git_changed_paths(ws, base):
@@ -4350,11 +4469,42 @@ def cmd_next_bolt(ws, args):
     require_stage(state, {"CHECK"}, "next-bolt")
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
+    planned = _require_planned_contract(ws, state, "next-bolt")
+    bolt = state["bolt"]
+    if bolt >= planned:
+        die(
+            f"next-bolt: no planned build pass remains after build pass {bolt:02d} "
+            f"({planned} planned). Use amend-spec if the contract needs more work, "
+            "or close-loop when the completed contract is accepted.",
+            EXIT_FAIL,
+        )
+
+    bolt_base = _git_head(ws)
+    if cfg.get("scope_check", False) and not bolt_base:
+        die(
+            'scope_check requires a git repository with at least one commit; '
+            'commit the current state first (or set "scope_check": false)',
+            EXIT_FAIL,
+        )
+    dirty = _git_dirty_non_prumo_paths(ws)
+    if dirty:
+        shown = ", ".join(dirty[:8])
+        if len(dirty) > 8:
+            shown += f", and {len(dirty) - 8} more"
+        warn(
+            f"next-bolt: continuing with {len(dirty)} dirty non-.prumo "
+            f"file(s) left after build pass {bolt:02d}: {shown}"
+        )
+        warn(
+            "next-bolt: tracked and untracked uncommitted files will be "
+            "attributed to the next pass in scope and blind-review evidence; "
+            "in future, commit or discard bolt output before running next-bolt"
+        )
+
     # Defensive: REVIEW always unseals before CHECK, but a workspace
     # written by an interrupted command must never carry sealed files into the
     # next bolt (the bolt report below has to exist at its real path).
     unseal_on_exit(ws, state)
-    bolt = state["bolt"]
     bp = ws.bolt_path(bolt)
     if bp.exists():
         with open(bp, "r", encoding="utf-8") as fh:
@@ -4369,21 +4519,13 @@ def cmd_next_bolt(ws, args):
     fb = ws.artifact("human_feedback.md")
     if fb.exists():
         fb.unlink()
-    # B2: set bolt_base to git HEAD for the new bolt (refuse if scope_check needs git)
-    bolt_base = _git_head(ws)
-    if cfg.get("scope_check", False) and not bolt_base:
-        die(
-            'scope_check requires a git repository with at least one commit; '
-            'commit the current state first (or set "scope_check": false)',
-            EXIT_FAIL,
-        )
     state["bolt_base"] = bolt_base
     enter_stage(ws, state, "BUILD")
     save_state(ws, state)
-    audit(ws, "TRANSITION", event="next-bolt", to="BUILD", bolt=state["bolt"], approved_by=approver)
+    audit(ws, "TRANSITION", event="next-bolt", to="BUILD", bolt=state["bolt"],
+          planned_bolts=planned, approved_by=approver)
     print(_trans_str("CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
     emit_chained(ws, state, cfg, _trans_str("CHECK", "BUILD", f"build pass {state['bolt']:02d}"))
-
 
 def cmd_steer(ws, args):
     check_worker_guard()
@@ -4397,7 +4539,10 @@ def cmd_steer(ws, args):
         )
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
-    feedback = args.feedback or ""
+    feedback = (args.feedback or "").strip()
+    if not feedback:
+        die("steer: --feedback is required and must not be empty. "
+            "Say what must change; use reset-breaker to retry as-is.", EXIT_FAIL)
     # A steer can be issued from a breaker-tripped REVIEW: restore first so the
     # bolt report is written to its real path, not left in .prumo/.sealed/.
     unseal_on_exit(ws, state)
@@ -4461,7 +4606,8 @@ def cmd_rework(ws, args):
     if not feedback:
         die("rework: --feedback is required and must not be empty. "
             "Say what is wrong so the worker knows what to fix.", EXIT_FAIL)
-    target, outputs = REWORK_ROUTES[stage]
+    target = REWORK_ROUTES[stage]
+    outputs = ROLE_OUTPUTS[target][1]
     # No rework route leaves REVIEW today, but the restore is unconditional and
     # idempotent: any future route that does must not strand sealed files.
     unseal_on_exit(ws, state)
@@ -4475,6 +4621,13 @@ def cmd_rework(ws, args):
                  f"{stage_label(stage)} -> {stage_label(target)} (rework: rewrite {outputs} incorporating human_feedback.md)")
 
 
+def _clear_closed_loop_state(state):
+    state["spec_hash"] = ""
+    state["bolt_base"] = ""
+    state["baseline"] = {}
+    state["sealed_files"] = []
+
+
 def cmd_close_loop(ws, args):
     check_worker_guard()
     state = load_state(ws)
@@ -4483,12 +4636,24 @@ def cmd_close_loop(ws, args):
     cfg = load_config(ws)
     approver = require_approver(ws, args, cfg)
     loop = state["loop"]
+    bolt = state["bolt"]
     ts = now_iso()
 
     # 1. Refuse if history/loop_XX already exists (BEFORE editing anything)
     hist = ws.history_loop_dir(loop)
     if hist.exists():
         die(f"close-loop: {hist.relative_to(ws.repo_root)} already exists.", EXIT_FAIL)
+
+    planned = _require_planned_contract(ws, state, "close-loop")
+    if bolt < planned:
+        remaining = planned - bolt
+        die(
+            f"close-loop: {remaining} planned build pass(es) remain after "
+            f"build pass {bolt:02d} ({planned} planned). Closing is lawful only "
+            "after the final planned build pass; use next-bolt, steer, or amend-spec.",
+            EXIT_FAIL,
+        )
+
     # A loop should never close while in REVIEW, but if it does, restore the
     # sealed files first: the archive below moves artifacts/ and would leave
     # anything still in .prumo/.sealed/ orphaned outside history.
@@ -4502,23 +4667,51 @@ def cmd_close_loop(ws, args):
         )
     hist.mkdir(parents=True, exist_ok=True)
 
-    # Move artifacts/* to history/loop_XX/
-    if ws.artifacts_dir.exists():
-        for item in ws.artifacts_dir.iterdir():
-            if item.name == "bolts":
-                dest_bolts = hist / "bolts"
-                dest_bolts.mkdir(parents=True, exist_ok=True)
-                for b in item.iterdir():
-                    shutil.move(str(b), str(dest_bolts / b.name))
-                item.rmdir()
-            elif item.name in ("last_error.txt", "human_feedback.md"):
-                shutil.move(str(item), str(hist / item.name))
-            else:
-                shutil.move(str(item), str(hist / item.name))
+    close_notes = (args.notes or "").strip()
+    bp = ws.bolt_path(bolt)
+    if bp.exists():
+        with open(bp, "r", encoding="utf-8") as fh:
+            bolt_text = fh.read()
+        bolt_text = set_field(bolt_text, "6", "Decision", "`CLOSE_LOOP`")
+        bolt_text = set_field(
+            bolt_text, "6", "Human Steering Notes", close_notes or "`NOT PROVIDED`"
+        )
+        bolt_text = set_field(bolt_text, "6", "Approved By", f"`{approver}`")
+        bolt_text = set_field(bolt_text, "6", "Recorded At", f"`{now_iso()}`")
+        with open(bp, "w", encoding="utf-8") as fh:
+            fh.write(bolt_text)
 
-    # 4. Save state.json snapshot into archive
+    # Move the contract artifact set, bolt records, evidence logs, and the
+    # machine's decision artifacts to history/loop_XX/. Unknown files are not
+    # silently absorbed into the permanent record.
+    if ws.artifacts_dir.exists():
+        for name in list(ARTIFACT_FILES) + ["last_error.txt", "human_feedback.md"]:
+            src = ws.artifact(name)
+            if src.exists():
+                shutil.move(str(src), str(hist / name))
+        for dirname in ("bolts", "evidence"):
+            src = ws.artifacts_dir / dirname
+            if src.exists():
+                shutil.move(str(src), str(hist / dirname))
+        if ws.artifacts_dir.exists():
+            for item in ws.artifacts_dir.iterdir():
+                warn(
+                    "close-loop: leaving non-contract artifact "
+                    f"{item.relative_to(ws.repo_root)} out of the archive"
+                )
+
+    # 4. Save state.json snapshot into archive, marked so a closed loop can
+    # never be mistaken for a dropped one.
+    archived_state = json.loads(json.dumps(state))
+    archived_state["status"] = "CLOSED"
+    archived_state["archived_at"] = ts
+    archived_state["archived_by"] = approver
+    archived_state["archive_event"] = "close-loop-next" if args.next else "close-loop"
+    archived_state["planned_bolts"] = planned
+    if close_notes:
+        archived_state["close_notes"] = close_notes
     with open(hist / "state.json", "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2, sort_keys=True)
+        json.dump(archived_state, fh, indent=2, sort_keys=True)
         fh.write("\n")
 
     # 4b. Archive the core that governed this loop (copy, never move: the
@@ -4538,18 +4731,23 @@ def cmd_close_loop(ws, args):
         state["retries"] = 0
         state["awaiting_human"] = True
         state["circuit_broken"] = False
-        state["spec_hash"] = ""
-        state["bolt_base"] = ""
-        state["baseline"] = {}
+        _clear_closed_loop_state(state)
         save_state(ws, state)
         seed_artifacts(ws, state["loop"])
-        audit(ws, "TRANSITION", event="close-loop-next", to="SEED", loop=state["loop"], approved_by=approver)
+        audit(ws, "TRANSITION", event="close-loop-next", to="SEED", loop=loop,
+              next_loop=state["loop"], bolt=bolt, planned_bolts=planned,
+              approved_by=approver)
         print(_trans_str("CHECK", "SEED", f"run {state['loop']:02d}"))
         emit_chained(ws, state, cfg, _trans_str("CHECK", "SEED", f"run {state['loop']:02d}"))
     else:
         state["stage"] = "DONE"
+        state["retries"] = 0
+        state["awaiting_human"] = False
+        state["circuit_broken"] = False
+        _clear_closed_loop_state(state)
         save_state(ws, state)
-        audit(ws, "TRANSITION", event="close-loop", to="DONE", approved_by=approver)
+        audit(ws, "TRANSITION", event="close-loop", to="DONE", loop=loop,
+              bolt=bolt, planned_bolts=planned, approved_by=approver)
         print(_trans_str("CHECK", "DONE"))
         emit_chained(ws, state, cfg, _trans_str("CHECK", "DONE"))
 
@@ -4756,7 +4954,7 @@ def _dashboard_directive(ws, state, cfg):
 
 
 def _stage_kind(stage):
-    if stage in WAIT_HUMAN_STAGES:
+    if stage in WAIT_HUMAN_STAGES or stage == "DONE":
         return "human"
     if stage == "GATE":
         return "gate"
@@ -4829,10 +5027,12 @@ def _render_dashboard(ws):
         max_r = int(cfg.get("max_retries", 0))
     except (TypeError, ValueError):
         max_r = 0
+    planned = frozen_planned_bolt_count(ws, state)
+    bolt_fact = (f"{state.get('bolt', 0):02d} of {planned:02d}" if planned
+                 else f"{state.get('bolt', 0):02d}")
     facts = [
         ("stage", f"{stage_label(stage)} ({cur_idx + 1}/{len(STAGE_ORDER)})" if cur_idx >= 0 else stage_label(stage)),
-        ("build pass", f"{state.get('bolt', 0):02d}"),
-        ("prototype round", str(state.get("proto_round", 0))),
+        ("build pass", bolt_fact),
         ("attempt", f"{state.get('retries', 0) + 1} of {max_r + 1}"),
         ("circuit breaker", "TRIPPED" if breaker else "ok"),
         ("spec hash", spec_hash),
@@ -4851,12 +5051,9 @@ def _render_dashboard(ws):
     # this loop is cutting toward -------------------------------------------
     seed_text = _north_star_seed_text(ws)
     goal = _seed_scalar(seed_text, "2", "Core Problem / Goal") if seed_text else ""
-    scope = str(state.get("selected_scope", "") or "")
     lines = []
     if goal:
         lines.append(f"<p class=\"sub\">{esc(goal)}</p>")
-    if scope:
-        lines.append(f"<p class=\"sub\">selected scope: {esc(scope)}</p>")
     if lines:
         body += ["<h2>This run is cutting toward</h2>"] + lines
 
@@ -4895,10 +5092,9 @@ def _render_dashboard(ws):
         for row in rows:
             meta_bits = []
             kv = row["meta"]
-            key_labels = {"approved_by": "approved by", "option": "option",
-                          "variant": "variant", "reason": "reason",
-                          "round": "prototype round", "bolt": "build pass",
-                          "to": "to", "loop": "run"}
+            key_labels = {"approved_by": "approved by", "reason": "reason",
+                          "bolt": "build pass", "planned_bolts": "planned build passes",
+                          "to": "to", "loop": "run", "next_loop": "next run"}
             for key, label in key_labels.items():
                 if kv.get(key):
                     value = kv[key]
@@ -5031,7 +5227,7 @@ def build_parser():
     s.add_argument("--approved-by", default=None, dest="approved_by")
     s = chain_json(sub.add_parser("reset-breaker", help="Clear circuit breaker -> BUILD."))
     s.add_argument("--approved-by", default=None, dest="approved_by")
-    s = chain_json(sub.add_parser("close-loop", help="Archive loop and reset or finish."))
+    s = chain_json(sub.add_parser("close-loop", help="Archive the run and reseed or finish."))
     s.add_argument("--next", action="store_true")
     s.add_argument("--notes", default="")
     s.add_argument("--approved-by", default=None, dest="approved_by")
