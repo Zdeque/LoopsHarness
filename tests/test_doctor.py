@@ -65,6 +65,8 @@ class TestDoctorAuditChain(DoctorCase):
         r = self.doctor()
         self.assertEqual(self.status_of(r.stdout, "audit"), "FAIL", r.stdout)
         self.assertIn("empty although state has advanced", r.stdout)
+        audit_lines = [ln for ln in r.stdout.splitlines() if "  audit:" in ln]
+        self.assertEqual(len(audit_lines), 1, r.stdout)
         self.assertEqual(r.returncode, 1)
 
     def test_legacy_unhashed_line_warns(self):

@@ -273,20 +273,63 @@ def _any_protected(paths, ws):
 
 
 def _sed_targets_protected(argv, ws):
-    """sed -i writes to every positional argument after the script (and -e/-f)."""
-    targets = []
+    """sed -i writes input files, never the script operand(s).
+
+    sed's first positional operand is the script only when no -e/-f script was
+    supplied. Treating it as a file is harmless, but treating it as the script
+    when -e was used misses the real first input file.
+    """
+    positional = []
+    script_supplied = False
     skip = False
+    end_options = False
     for arg in argv[1:]:
         if skip:
             skip = False
             continue
-        if arg in ("-e", "-f", "-l"):
+        if end_options:
+            positional.append(arg)
+            continue
+        if arg == "--":
+            end_options = True
+            continue
+        if arg in ("-e", "-f", "--expression", "--file"):
+            script_supplied = True
             skip = True
+            continue
+        if arg == "-l":
+            skip = True
+            continue
+        if (arg.startswith("--expression=") or arg.startswith("--file=")
+                or (arg.startswith("-e") and len(arg) > 2)
+                or (arg.startswith("-f") and len(arg) > 2)):
+            script_supplied = True
             continue
         if arg.startswith("-"):
             continue
-        targets.append(arg)
-    return _any_protected(targets[1:], ws)  # targets[0] is the sed script
+        positional.append(arg)
+    targets = positional if script_supplied else positional[1:]
+    return _any_protected(targets, ws)
+
+
+def _sed_in_place(argv):
+    """True when a sed argv uses a short or long in-place option.
+
+    Short sed options may be clustered (`sed -ni`). Stop scanning a cluster at
+    -e/-f/-l because the rest of the token is that option's argument, not more
+    flags.
+    """
+    for arg in argv[1:]:
+        if arg == "--in-place" or arg.startswith("--in-place="):
+            return True
+        if not arg.startswith("-") or arg.startswith("--") or arg == "-":
+            continue
+        for ch in arg[1:]:
+            if ch == "i":
+                return True
+            if ch in "efl":
+                break
+    return False
 
 
 def _inline_code_targets_protected(code, ws):
@@ -382,7 +425,7 @@ def _exec_targets_protected(command, ws):
             reason = _delete_targets_protected(argv, ws)
         elif name == "tee":
             reason = _tee_targets_protected(argv, ws)
-        elif name == "sed" and any(a.startswith("-i") for a in argv[1:]):
+        elif name == "sed" and _sed_in_place(argv):
             reason = _sed_targets_protected(argv, ws)
         elif re.fullmatch(r"python[0-9.]*", name):
             reason = None

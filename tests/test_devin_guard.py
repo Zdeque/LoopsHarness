@@ -422,6 +422,20 @@ class TestDevinGuard(GuardCase, unittest.TestCase):
             command="tee -a .prumo/audit.log < x")))
         self.assertAllowed(self.run_guard("exec-guard", self.payload(command="tee /tmp/z")))
 
+    def test_sed_in_place_expression_forms_still_blocked(self):
+        for cmd in [
+            "sed -i -e 's/a/b/' .prumo/state.json",
+            "sed -i -e 's/a/b/' -e 's/c/d/' .prumo/state.json",
+            "sed --in-place 's/a/b/' .prumo/state.json",
+            "sed --in-place=.bak -e 's/a/b/' .prumo/state.json",
+            "sed -ni 's/a/b/' .prumo/state.json",
+            "sed -in 's/a/b/' .prumo/state.json",
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
+        self.assertAllowed(self.run_guard("exec-guard", self.payload(
+            command="sed -e 's/a/b/' .prumo/state.json")))
+
     def test_whole_loops_dir_delete_or_replace_blocked(self):
         for cmd in ["rm -rf .prumo", "rm -rf .prumo/", "cp -r src/ .prumo"]:
             self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))

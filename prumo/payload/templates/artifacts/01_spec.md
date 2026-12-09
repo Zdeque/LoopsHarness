@@ -14,8 +14,8 @@
 ## 1. Objective, Repo Baseline & Success Signal
 <!-- What this loop delivers, what the repository already contains, and how the human will know the loop was worth shipping. -->
 
-- **Objective:** 
-- **Target User & Context:** 
+- **Objective:**
+- **Target User & Context:**
 - **Repo Baseline:** (existing files, behavior, constraints, and prior art the specifier inspected)
 - **Success Signal / Measurement Anchor:** (the observable outcome inherited from `00_seed.md`, with any baseline that is known)
 
@@ -24,13 +24,13 @@
 ## 2. Constraints & Explicit Exclusions
 <!-- Boundaries the builder and reviewer must enforce. If there are truly no exclusions, write `None — <reason>` explicitly. -->
 
-- **Hard Constraints:** 
-- **Forbidden Approaches:** 
+- **Hard Constraints:**
+- **Forbidden Approaches:**
 
 ### Explicit Exclusions (Out of Scope for This Loop)
 
-1. **Exclusion 1:** — *Reason:* 
-2. **Exclusion 2:** — *Reason:* 
+1. **Exclusion 1:** — *Reason:*
+2. **Exclusion 2:** — *Reason:*
 
 ---
 
@@ -49,19 +49,19 @@
 <!-- Each Bolt must be small enough to implement, gate-check, and blind-review in a single worker pass. Use real paths; `path/to/...` and `<...>` placeholders are rejected. -->
 
 ### `Bolt 01`: `<Foundation & Core Logic>`
-- **Objective:** 
+- **Objective:**
 - **Files Allowed to Create/Modify:**
   - `path/to/file_1`
   - `path/to/test_1`
-- **Required Tests:** 
+- **Required Tests:**
 - **Acceptance Criteria Satisfied:** `AC-01`, `AC-02`
 
 ### `Bolt 02`: `<Integration & User-Facing Behavior>`
-- **Objective:** 
+- **Objective:**
 - **Files Allowed to Create/Modify:**
   - `path/to/file_2`
   - `path/to/test_2`
-- **Required Tests:** 
+- **Required Tests:**
 - **Acceptance Criteria Satisfied:** `AC-03`
 
 ---
@@ -69,7 +69,7 @@
 ## 5. Architecture, Interfaces & Dependency Rules
 <!-- Exact production architecture and contracts so builder and reviewer share one unambiguous target. Production code must never depend on harness scratch or history files. -->
 
-- **Runtime & Framework:** 
+- **Runtime & Framework:**
 - **Target File Tree:**
   ```text
   src/
@@ -87,8 +87,8 @@ title             | string   | yes      | non-empty, <= 120 chars
 ```
 
 ### Contract B: `<Error & Edge-Case Behavior>`
-- **Empty / Missing Input:** 
-- **Invalid Input:** 
+- **Empty / Missing Input:**
+- **Invalid Input:**
 
 - **Approved New Dependencies:** `None`
 - **Forbidden Patterns:**
@@ -106,7 +106,7 @@ title             | string   | yes      | non-empty, <= 120 chars
 
 - **Decision:** `PENDING` <!-- PENDING | FROZEN -->
 - **Spec SHA-256 Digest:** `PENDING`
-- **Human Notes:** 
+- **Human Notes:**
 - **Approved By:** `PENDING`
 - **Frozen At:** `PENDING`
 - **Amendments:** `PENDING`
@@ -118,7 +118,7 @@ title             | string   | yes      | non-empty, <= 120 chars
 <!-- Every choice the specifier made without explicit human input, plus questions it could not resolve. Approving this document approves these assumptions. -->
 
 ### Assumptions Made by `specifier`
-- 
+-
 
 ### Open Questions for Human
-1. 
+1.

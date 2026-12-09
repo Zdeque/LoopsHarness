@@ -892,6 +892,8 @@ def load_state(ws):
         die(f"state.json not found at {ws.state_path}. Run 'init' first.", EXIT_FAIL)
     except json.JSONDecodeError as exc:
         die(f"state.json is corrupt: {exc}", EXIT_FAIL)
+    if not isinstance(state, dict):
+        die("state.json: top-level value must be an object.", EXIT_FAIL)
     stage = state.get("stage")
     if stage in REMOVED_STAGES:
         die(
@@ -1018,9 +1020,7 @@ def validate_config(cfg):
         if not _config_int(cfg["gate_timeout_sec"]) or cfg["gate_timeout_sec"] <= 0:
             die("config.json: 'gate_timeout_sec' must be a positive integer.")
     # Optional: scope_check
-    if "scope_check" in cfg and (
-        not isinstance(cfg["scope_check"], bool) or isinstance(cfg["scope_check"], int) and cfg["scope_check"] not in (True, False)
-    ):
+    if "scope_check" in cfg and not isinstance(cfg["scope_check"], bool):
         die("config.json: 'scope_check' must be a boolean true/false, not a string or number.")
     # Optional: approvers
     if "approvers" in cfg:
@@ -1041,6 +1041,8 @@ def validate_config(cfg):
     if not isinstance(cfg["plugins"], list):
         die("config.json: 'plugins' must be a list.")
     for i, p in enumerate(cfg["plugins"]):
+        if not isinstance(p, dict):
+            die(f"config.json: plugins[{i}] must be an object.")
         for k in ("name", "enabled", "cmd"):
             if k not in p:
                 die(f"config.json: plugins[{i}] missing '{k}'.")
@@ -2341,25 +2343,26 @@ def cmd_doctor(ws, args):
 
     # 8. audit chain
     if ws.audit_path.exists():
-        st, det = verify_audit(ws.audit_path)
-        line(st, "audit", det or "chain ok")
-        if st == "FAIL":
-            fails.append("audit")
-        elif st == "WARN":
-            warns.append("audit")
+        if ws.audit_path.stat().st_size == 0:
+            if state is not None and state.get("state_version", 1) > 1:
+                line("FAIL", "audit", "audit log is empty although state has advanced")
+                fails.append("audit")
+            else:
+                line("WARN", "audit", "audit log is empty")
+                warns.append("audit")
+        else:
+            st, det = verify_audit(ws.audit_path)
+            line(st, "audit", det or "chain ok")
+            if st == "FAIL":
+                fails.append("audit")
+            elif st == "WARN":
+                warns.append("audit")
     else:
         if state is not None and state.get("state_version", 1) > 1:
             line("FAIL", "audit", "audit log is missing although state has advanced")
             fails.append("audit")
         else:
             line("PASS", "audit", "no audit log yet")
-    if state is not None and ws.audit_path.exists() and ws.audit_path.stat().st_size == 0:
-        if state.get("state_version", 1) > 1:
-            line("FAIL", "audit", "audit log is empty although state has advanced")
-            fails.append("audit")
-        else:
-            line("WARN", "audit", "audit log is empty")
-            warns.append("audit")
 
     # 9. spec_hash matches digest while a contract is live; terminal DONE has
     # none because close-loop deliberately clears the frozen-contract state.
@@ -4228,9 +4231,7 @@ def cmd_gate(ws, args):
                 out = (r.stdout or "") + (r.stderr or "")
             except subprocess.TimeoutExpired as exc:
                 exit_code = "TIMEOUT"
-                out = (exc.stdout or "") + (exc.stderr or "") if isinstance(exc.stdout, str) else ""
-                if not isinstance(out, str):
-                    out = ""
+                out = _captured_output(exc.stdout, exc.stderr)
             duration = (_dt.datetime.now(_dt.timezone.utc) - started).total_seconds()
             out_tail = out[-2000:]
             slug = _slugify(p["name"])

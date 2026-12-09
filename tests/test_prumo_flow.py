@@ -525,6 +525,30 @@ class TestLoopsFlow(PrumoTestCase):
         self.assertFalse(state["circuit_broken"])
         self.assertEqual((state["stage"], state["retries"]), ("BUILD", 0))
 
+    def test_plugin_timeout_preserves_byte_output_in_log(self):
+        self.goto_build()
+        cfg_path = self.target / ".prumo" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        py = shlex.quote(sys.executable)
+        child = (
+            "import sys,time; sys.stdout.write('plugin-timeout-proof'); "
+            "sys.stdout.flush(); time.sleep(5)"
+        )
+        cfg["plugins"] = [{
+            "name": "visual_proof",
+            "enabled": True,
+            "cmd": f"{py} -c {shlex.quote(child)}",
+            "timeout_sec": 1,
+        }]
+        cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        r = self.run_cmd("gate")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(load_state(self.target)["stage"], "BUILD")
+        logs = list((self.target / ".prumo" / "artifacts" / "evidence" / "bolt_01" / "attempt_01").glob("*visual_proof.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("plugin-timeout-proof", logs[0].read_text(encoding="utf-8"))
+        self.assertIn("plugin-timeout-proof", (self.target / ".prumo" / "artifacts" / "last_error.txt").read_text(encoding="utf-8"))
+
     def test_blind_review_blocked_routes_to_build_without_losing_error(self):
         self.goto_build()
         self.must_mutate("gate")

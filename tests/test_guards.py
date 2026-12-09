@@ -133,6 +133,15 @@ class TestGuards(PrumoTestCase):
         self.assertIn("removed", r.stderr.lower())
         self.assertIn("no migration path", r.stderr)
 
+    def test_valid_non_object_state_fails_without_traceback(self):
+        for blob in ("[]", "null", "\"text\""):
+            with self.subTest(blob=blob):
+                (self.target / ".prumo" / "state.json").write_text(blob, encoding="utf-8")
+                r = self.run_cmd("status")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("top-level value must be an object", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+
     def test_commands_fail_without_tracebacks(self):
         self.fill_seed()
         self.must_mutate("seed")

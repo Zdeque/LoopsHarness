@@ -216,6 +216,15 @@ class TestValidateConfig(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self._quiet_validate(cfg)
 
+    def test_non_object_gate_and_plugin_entries_fail_cleanly(self):
+        for key in ("gates", "plugins"):
+            for entry in (None, 7, "x"):
+                with self.subTest(key=key, entry=entry):
+                    cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
+                    cfg[key] = [entry]
+                    with self.assertRaises(SystemExit):
+                        self._quiet_validate(cfg)
+
     def test_approvers_must_be_list(self):
         cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
         cfg["approvers"] = "Ana"

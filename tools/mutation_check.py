@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Session 13 Part C: mutation spot-check.
+"""Mutation spot-check for the Prumo 2.0 machine.
 
 For each mutation: patch the source, run the targeted tests, require at least
 one FAILURE/ERROR, restore the file byte-identically, verify the hash, and
@@ -110,6 +110,23 @@ MUTATIONS = [
         "        if state_stage(ws) in SPEC_AMEND_STAGES:\n            return None\n",
         "        if False:\n            return None\n",
         ["tests.test_devin_guard.TestDevinGuard.test_spec_write_allowed_at_build_check_and_gate_when_frozen"],
+    ),
+    (
+        "plugin timeout drops byte-valued output",
+        CORE,
+        '            except subprocess.TimeoutExpired as exc:\n'
+        '                exit_code = "TIMEOUT"\n'
+        '                out = _captured_output(exc.stdout, exc.stderr)\n'
+        '            duration = (_dt.datetime.now(_dt.timezone.utc) - started).total_seconds()\n'
+        '            out_tail = out[-2000:]\n'
+        '            slug = _slugify(p["name"])\n',
+        '            except subprocess.TimeoutExpired as exc:\n'
+        '                exit_code = "TIMEOUT"\n'
+        '                out = (exc.stdout or "") + (exc.stderr or "") if isinstance(exc.stdout, str) else ""\n'
+        '            duration = (_dt.datetime.now(_dt.timezone.utc) - started).total_seconds()\n'
+        '            out_tail = out[-2000:]\n'
+        '            slug = _slugify(p["name"])\n',
+        ["tests.test_prumo_flow.TestLoopsFlow.test_plugin_timeout_preserves_byte_output_in_log"],
     ),
     (
         "run-worker does not clear a stale last_error on success",
