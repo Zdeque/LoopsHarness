@@ -13,7 +13,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GUARD = REPO_ROOT / "prumo" / "payload" / "core" / "hooks" / "devin_guard.py"
 
 
-class GuardCase(unittest.TestCase):
+class GuardCase:
+    """Synthetic guard-workspace fixture and assertions, mixed into TestCase classes."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self.tmp.name) / "repo"
@@ -62,6 +64,8 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+
+class TestDevinGuard(GuardCase, unittest.TestCase):
     # --- record + exec-guard approval flow ------------------------------------
 
     def test_human_command_blocked_without_ask(self):
@@ -80,7 +84,7 @@ class GuardCase(unittest.TestCase):
         # record in turn p1, then a command in turn p2 must still be blocked
         self.run_guard("record", self.payload(prompt="p1"))
         r = self.run_guard("exec-guard", self.payload(
-            command="python .prumo/prumo.py choose --option A --approved-by Ana", prompt="p2"))
+            command="python .prumo/prumo.py next-bolt --approved-by Ana", prompt="p2"))
         self.assertEqual(r.returncode, 2)
 
     def test_non_human_commands_pass(self):
@@ -92,8 +96,8 @@ class GuardCase(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{cmd}: {r.stderr}")
 
     def test_all_human_commands_blocked(self):
-        for cmd in ["seed", "choose", "proto", "approve-spec", "next-bolt", "steer",
-                    "finish-build", "confirm-deploy", "reset-breaker", "close-loop", "rework"]:
+        for cmd in ["seed", "approve-spec", "amend-spec", "next-bolt", "steer",
+                    "reset-breaker", "close-loop", "drop", "rework"]:
             r = self.run_guard("exec-guard", self.payload(
                 command=f"python .prumo/prumo.py {cmd} --approved-by Ana"))
             self.assertEqual(r.returncode, 2, f"{cmd} should be blocked without ask")
@@ -111,55 +115,53 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
     def test_history_write_blocked(self):
-        r = self.run_guard("write-guard", self.payload(file_path=".prumo/history/loop_01/04_spec.md"))
+        r = self.run_guard("write-guard", self.payload(file_path=".prumo/history/loop_01/01_spec.md"))
         self.assertEqual(r.returncode, 2)
 
     def test_spec_write_blocked_when_frozen(self):
         # Session 13 (A1): a frozen spec is only editable where `amend-spec`
-        # accepts it (BUILD / BOLT_CHECK). Everywhere else the write is refused.
+        # accepts it (BUILD / CHECK / GATE). Everywhere else the write is refused.
         (self.ws / "state.json").write_text(
             json.dumps({"spec_hash": "abc123", "stage": "REVIEW"}), encoding="utf-8")
-        r = self.run_guard("write-guard", self.payload(file_path=".prumo/artifacts/04_spec.md"))
+        r = self.run_guard("write-guard", self.payload(file_path=".prumo/artifacts/01_spec.md"))
         self.assertEqual(r.returncode, 2)
         self.assertIn("frozen", r.stderr)
-        self.assertIn("only at BUILD or BOLT_CHECK via amend-spec", r.stderr)
+        self.assertIn("only at BUILD, CHECK, or GATE via amend-spec", r.stderr)
 
     def test_spec_write_allowed_before_freeze(self):
-        r = self.run_guard("write-guard", self.payload(file_path=".prumo/artifacts/04_spec.md"))
+        r = self.run_guard("write-guard", self.payload(file_path=".prumo/artifacts/01_spec.md"))
         self.assertEqual(r.returncode, 0, r.stderr)
 
     # --- Session 13 A1: the freeze is a stage rule, not a blanket ban ----------
     #
     # The digest check at `gate` is what actually enforces the freeze (exit 2).
-    # The hook only answers "is editing legal right now": it is at BUILD and
-    # BOLT_CHECK, the two stages `amend-spec` accepts, because the documented
-    # amend flow is "edit 04_spec.md, then amend-spec to re-freeze and audit it".
+    # The hook only answers "is editing legal right now": it is at BUILD,
+    # CHECK, and GATE, the stages `amend-spec` accepts, because the documented
+    # amend flow is "edit 01_spec.md, then amend-spec to re-freeze and audit it".
 
     def set_frozen_stage(self, stage):
         (self.ws / "state.json").write_text(
             json.dumps({"spec_hash": "abc123", "stage": stage}), encoding="utf-8")
 
-    def test_spec_write_allowed_at_build_and_bolt_check_when_frozen(self):
-        for stage in ("BUILD", "BOLT_CHECK"):
+    def test_spec_write_allowed_at_build_check_and_gate_when_frozen(self):
+        for stage in ("BUILD", "CHECK", "GATE"):
             self.set_frozen_stage(stage)
             for tool in ("edit", "write", "Edit", "Write"):
                 r = self.run_guard("write-guard", self.payload(
-                    file_path=".prumo/artifacts/04_spec.md", tool_name=tool))
+                    file_path=".prumo/artifacts/01_spec.md", tool_name=tool))
                 self.assertAllowed(r)
             r = self.run_guard("write-guard", self.payload(
-                file_path=str(self.ws / "artifacts" / "04_spec.md")))
+                file_path=str(self.ws / "artifacts" / "01_spec.md")))
             self.assertAllowed(r)
 
     def test_spec_write_blocked_in_every_other_stage_when_frozen(self):
-        stages = ("SEED", "SCAN", "PROTOTYPE", "PROTO_CHECK", "SPEC",
-                  "SPEC_APPROVAL", "GATE", "REVIEW", "PUBLISH", "MEASURE",
-                  "DEPLOY_CONFIRM", "CLOSE_LOOP", "DONE", "", "NOT_A_STAGE")
+        stages = ("SEED", "SPEC", "SPEC_APPROVAL", "REVIEW", "DONE", "", "NOT_A_STAGE")
         for stage in stages:
             self.set_frozen_stage(stage)
             r = self.run_guard("write-guard", self.payload(
-                file_path=".prumo/artifacts/04_spec.md"))
+                file_path=".prumo/artifacts/01_spec.md"))
             self.assertBlocked(r, "frozen")
-            self.assertIn("only at BUILD or BOLT_CHECK via amend-spec", r.stderr)
+            self.assertIn("only at BUILD, CHECK, or GATE via amend-spec", r.stderr)
 
     def test_spec_write_allowed_at_build_even_when_state_is_unreadable(self):
         """A frozen spec with a corrupt state.json is still editable nowhere
@@ -167,11 +169,11 @@ class GuardCase(unittest.TestCase):
         (self.ws / "state.json").write_text(
             json.dumps({"spec_hash": "abc123"}), encoding="utf-8")  # no stage key
         self.assertBlocked(self.run_guard("write-guard", self.payload(
-            file_path=".prumo/artifacts/04_spec.md")))
+            file_path=".prumo/artifacts/01_spec.md")))
         for blob in ("", "not json", "[]", '{"stage": 42}', "null"):
             (self.ws / "state.json").write_text(blob, encoding="utf-8")
             r = self.run_guard("write-guard", self.payload(
-                file_path=".prumo/artifacts/04_spec.md"))
+                file_path=".prumo/artifacts/01_spec.md"))
             self.assertEqual(r.returncode, 0, f"{blob!r}: a corrupt state means no freeze "
                                               f"is known, so the hook stays out of the way")
 
@@ -179,14 +181,14 @@ class GuardCase(unittest.TestCase):
         """The heredoc path and the edit-tool path now agree."""
         self.set_frozen_stage("BUILD")
         self.assertAllowed(self.run_guard("exec-guard", self.payload(
-            command="echo x >> .prumo/artifacts/04_spec.md")))
+            command="echo x >> .prumo/artifacts/01_spec.md")))
         self.assertAllowed(self.run_guard("exec-guard", self.payload(
-            command="python -c \"open('.prumo/artifacts/04_spec.md','w').write('x')\"")))
+            command="python -c \"open('.prumo/artifacts/01_spec.md','w').write('x')\"")))
         self.set_frozen_stage("REVIEW")
         self.assertBlocked(self.run_guard("exec-guard", self.payload(
-            command="echo x >> .prumo/artifacts/04_spec.md")))
+            command="echo x >> .prumo/artifacts/01_spec.md")))
         self.assertBlocked(self.run_guard("exec-guard", self.payload(
-            command="python -c \"open('.prumo/artifacts/04_spec.md','w').write('x')\"")))
+            command="python -c \"open('.prumo/artifacts/01_spec.md','w').write('x')\"")))
 
     def test_guard_spec_stages_match_the_cli(self):
         """SPEC_AMEND_STAGES mirrors AMEND_SPEC_STAGES in prumo.py."""
@@ -206,7 +208,7 @@ class GuardCase(unittest.TestCase):
             (self.ws / "state.json").write_text(
                 json.dumps({"spec_hash": "", "stage": stage}), encoding="utf-8")
             self.assertAllowed(self.run_guard("write-guard", self.payload(
-                file_path=".prumo/artifacts/04_spec.md")))
+                file_path=".prumo/artifacts/01_spec.md")))
 
     # --- the project core: human-owned, worker-proof ----------------------------
 
@@ -245,7 +247,7 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(r.returncode, 0, "a human session may draft the core")
 
     def test_normal_files_allowed(self):
-        for p in ["src/app.py", ".prumo/artifacts/01_sinais.md", "README.md"]:
+        for p in ["src/app.py", ".prumo/artifacts/00_seed.md", "README.md"]:
             r = self.run_guard("write-guard", self.payload(file_path=p))
             self.assertEqual(r.returncode, 0, f"{p}: {r.stderr}")
 
@@ -309,7 +311,7 @@ class GuardCase(unittest.TestCase):
             command="python .prumo/prumo.py approve-spec --approved-by Ana"))
         self.assertAllowed(first)
         second = self.run_guard("exec-guard", self.payload(
-            command="python .prumo/prumo.py choose --option A --approved-by Ana"))
+            command="python .prumo/prumo.py next-bolt --approved-by Ana"))
         self.assertBlocked(second)
         self.assertIn("ask", second.stderr.lower())
 
@@ -371,7 +373,7 @@ class GuardCase(unittest.TestCase):
             self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
 
     def test_rm_ordinary_allowed(self):
-        for cmd in ["rm /tmp/x", "rm -rf build/", "rm -f .prumo/artifacts/01_sinais.md"]:
+        for cmd in ["rm /tmp/x", "rm -rf build/", "rm -f .prumo/artifacts/00_seed.md"]:
             self.assertAllowed(self.run_guard("exec-guard", self.payload(command=cmd)))
 
     def test_python_inline_write_blocked(self):
@@ -420,10 +422,24 @@ class GuardCase(unittest.TestCase):
             command="tee -a .prumo/audit.log < x")))
         self.assertAllowed(self.run_guard("exec-guard", self.payload(command="tee /tmp/z")))
 
+    def test_sed_in_place_expression_forms_still_blocked(self):
+        for cmd in [
+            "sed -i -e 's/a/b/' .prumo/state.json",
+            "sed -i -e 's/a/b/' -e 's/c/d/' .prumo/state.json",
+            "sed --in-place 's/a/b/' .prumo/state.json",
+            "sed --in-place=.bak -e 's/a/b/' .prumo/state.json",
+            "sed -ni 's/a/b/' .prumo/state.json",
+            "sed -in 's/a/b/' .prumo/state.json",
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
+        self.assertAllowed(self.run_guard("exec-guard", self.payload(
+            command="sed -e 's/a/b/' .prumo/state.json")))
+
     def test_whole_loops_dir_delete_or_replace_blocked(self):
         for cmd in ["rm -rf .prumo", "rm -rf .prumo/", "cp -r src/ .prumo"]:
             self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
-        for cmd in ["rm -rf .prumo/prototypes/loop_01", "rm -rf build/",
+        for cmd in ["rm -rf .prumo/artifacts/bolts", "rm -rf build/",
                     "ls -la .prumo/", "cat .prumo/state.json"]:
             self.assertAllowed(self.run_guard("exec-guard", self.payload(command=cmd)))
 
@@ -486,46 +502,146 @@ class GuardCase(unittest.TestCase):
             self.assertTrue(record.exists(), f"{tool} must record the approval")
             record.unlink()
 
-    # --- PUBLISH deploy guard -------------------------------------------------
+    # --- core is read-only unless it writes the human-owned files ------------
 
-    def test_publish_stage_blocks_release_commands(self):
-        self.set_stage("PUBLISH")
-        for cmd in ["git push", "git push origin main", "gh pr merge 12 --squash",
-                    "gh release create v1.0", "npm publish", "twine upload dist/*",
-                    "cargo publish", "docker push me/app:1", "poetry publish",
-                    "cd repo && git push", "git status && git push"]:
-            r = self.run_guard("exec-guard", self.payload(command=cmd))
-            self.assertBlocked(r, "human")
-        self.assertIn("runbook", self.run_guard("exec-guard", self.payload(
-            command="git push")).stderr)
-
-    def test_publish_guard_applies_in_worker_mode_too(self):
-        self.set_stage("PUBLISH")
-        self.assertBlocked(self.run_guard("exec-guard",
-                                          self.payload(command="git push"), worker=True))
-
-    def test_release_commands_allowed_in_other_stages(self):
-        for stage in ("BUILD", "SEED", "DONE", ""):
-            self.set_stage(stage)
-            self.assertAllowed(self.run_guard("exec-guard", self.payload(
-                command="git push")))
-
-    def test_publish_stage_allows_innocent_commands(self):
-        self.set_stage("PUBLISH")
-        for cmd in ["git status", "git log --oneline", "git add -A",
-                    "git commit -m 'mention git push in the message'",
-                    'git commit -m "git push and npm publish are documented"',
-                    "cat 07_release.md", "npm run build", "gh pr view 12"]:
+    def test_core_check_is_read_only_and_needs_no_approval(self):
+        for cmd in ["python .prumo/prumo.py core",
+                    "python .prumo/prumo.py core --check"]:
             self.assertAllowed(self.run_guard("exec-guard", self.payload(command=cmd)))
 
-    def test_malformed_state_json_skips_publish_guard(self):
-        for blob in ["", "not json", "[]", '{"stage": 42}', "null"]:
-            (self.ws / "state.json").write_text(blob, encoding="utf-8")
-            self.assertAllowed(self.run_guard("exec-guard", self.payload(
-                command="git push")))
+    def test_core_init_and_render_are_human_write_commands(self):
+        for cmd in ["python .prumo/prumo.py core --init",
+                    "python .prumo/prumo.py core --render-md --approved-by Ana"]:
+            self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
+            self.run_guard("record", self.payload())
+            self.assertAllowed(self.run_guard("exec-guard", self.payload(command=cmd)))
 
-    def test_absent_state_json_skips_publish_guard(self):
-        (self.ws / "state.json").unlink()
+    def test_core_write_with_approved_by_but_no_ask_is_blocked(self):
+        r = self.run_guard("exec-guard", self.payload(
+            command="python .prumo/prumo.py core --render-md --approved-by Ana"))
+        self.assertBlocked(r)
+        self.assertIn("without asking", r.stderr)
+
+    # --- v2 worker restrictions ------------------------------------------------
+
+    def test_frozen_spec_write_blocked_in_worker_mode_even_at_amend_stage(self):
+        for stage in ("BUILD", "CHECK", "GATE"):
+            self.set_frozen_stage(stage)
+            r = self.run_guard("write-guard", self.payload(
+                file_path=".prumo/artifacts/01_spec.md"), worker=True)
+            self.assertBlocked(r, "workers never edit")
+            self.assertIn("frozen", r.stderr)
+
+    def test_unfrozen_spec_write_allowed_in_worker_mode_for_specifier(self):
+        (self.ws / "state.json").write_text(
+            json.dumps({"spec_hash": "", "stage": "SPEC"}), encoding="utf-8")
+        self.assertAllowed(self.run_guard("write-guard", self.payload(
+            file_path=".prumo/artifacts/01_spec.md"), worker=True))
+
+    def test_machine_tooling_writes_blocked_in_worker_mode(self):
+        paths = [
+            ".prumo/prumo.py",
+            ".prumo/config.json",
+            ".prumo/hooks/devin_guard.py",
+            ".prumo/plugins/web_visual.py",
+            ".prumo/templates/artifacts/01_spec.md",
+        ]
+        for path in paths:
+            r = self.run_guard("write-guard", self.payload(file_path=path), worker=True)
+            self.assertBlocked(r, "harness tooling")
+            self.assertAllowed(self.run_guard("write-guard", self.payload(file_path=path)))
+
+    def test_machine_tooling_shell_writes_blocked_in_worker_mode(self):
+        commands = [
+            "echo x > .prumo/config.json",
+            "cp /tmp/prumo.py .prumo/prumo.py",
+            "rm -f .prumo/hooks/devin_guard.py",
+            "mv x .prumo/templates/artifacts/01_spec.md",
+        ]
+        for cmd in commands:
+            self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd), worker=True))
+
+    def test_drop_is_never_a_worker_command(self):
+        self.run_guard("record", self.payload())
+        r = self.run_guard("exec-guard", self.payload(
+            command="python .prumo/prumo.py drop --next --reason bad --revert --force --approved-by Ana"),
+            worker=True)
+        self.assertBlocked(r, "workers never run human decision commands")
+        self.assertIn("drop", r.stderr)
+
+    # --- shell redirection quote stripping -------------------------------------
+
+    def test_redirection_inside_quotes_is_not_a_write(self):
+        for cmd in ["echo 'x > .prumo/state.json'",
+                    'echo "x >> .prumo/audit.log"',
+                    "git commit -m 'explain why > .prumo/state.json is dangerous'"]:
+            self.assertAllowed(self.run_guard("exec-guard", self.payload(command=cmd)))
+
+    def test_real_redirection_still_blocked_after_quote_stripping(self):
+        for cmd in ["echo x > .prumo/state.json",
+                    "echo 'harmless > text' && echo x >> .prumo/audit.log"]:
+            self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
+
+    def test_command_specific_checks_still_see_quoted_targets(self):
+        for cmd in ["cp /tmp/x '.prumo/state.json'",
+                    'mv /tmp/x ".prumo/audit.log"',
+                    "rm -f '.prumo/state.json'"]:
+            self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
+
+    def test_quoted_redirection_target_is_still_a_real_write(self):
+        for cmd in ["echo x > '.prumo/state.json'",
+                    'echo x >> ".prumo/audit.log"']:
+            self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
+
+    def test_core_write_flags_win_even_when_check_is_present(self):
+        for cmd in ["python .prumo/prumo.py core --check --init",
+                    "python .prumo/prumo.py core --check --render-md"]:
+            self.assertBlocked(self.run_guard("exec-guard", self.payload(command=cmd)))
+
+    def test_removed_v1_commands_are_not_human_guarded(self):
+        for cmd in ["choose", "proto", "finish-build", "confirm-deploy"]:
+            r = self.run_guard("exec-guard", self.payload(
+                command=f"python .prumo/prumo.py {cmd} --approved-by Ana"))
+            self.assertAllowed(r)
+
+    # --- read-guard: blind-review sealed files stay unreadable -----------------
+
+    def test_read_guard_blocks_direct_sealed_read_payloads(self):
+        sealed = ".prumo/.sealed/loop_01/02_evidence.md"
+        cases = [
+            ("read", {"file_path": sealed}),
+            ("Read", {"file_path": str(self.ws / ".sealed" / "loop_01" / "02_evidence.md")}),
+            ("grep", {"path": ".prumo/.sealed", "pattern": "secret"}),
+            ("Grep", {"path": ".prumo/.sealed/loop_01", "pattern": "secret"}),
+            ("grep", {"path": ".prumo", "glob_pattern": ".prumo/.sealed/**", "pattern": "secret"}),
+            ("Grep", {"path": ".prumo", "glob": ".prumo/.sealed/**", "pattern": "secret"}),
+            ("glob", {"path": ".prumo/.sealed", "pattern": "**/*"}),
+            ("Glob", {"path": ".prumo", "pattern": ".prumo/.sealed/**/*"}),
+        ]
+        for worker in (False, True):
+            for tool, tool_input in cases:
+                r = self.run_guard("read-guard", self.payload(
+                    tool_name=tool, tool_input=tool_input), worker=worker)
+                self.assertBlocked(r, "sealed")
+
+    def test_read_guard_allows_unrelated_reads_and_searches(self):
+        cases = [
+            ("read", {"file_path": ".prumo/artifacts/02_evidence.md"}),
+            ("grep", {"path": ".prumo/artifacts", "pattern": "STATUS"}),
+            ("grep", {"path": ".prumo/artifacts", "glob_pattern": "**/*.md", "pattern": ".prumo/.sealed"}),
+            ("glob", {"path": ".prumo/artifacts", "pattern": "**/*.md"}),
+            ("Glob", {"path": "src", "pattern": "**/*.py"}),
+        ]
+        for tool, tool_input in cases:
+            r = self.run_guard("read-guard", self.payload(tool_name=tool, tool_input=tool_input))
+            self.assertAllowed(r)
+
+    # --- removed PUBLISH stage has no special release logic in v2 --------------
+
+    def test_release_commands_are_not_stage_guarded_in_v2(self):
+        # PUBLISH is a removed 1.x stage. The v2 machine never enters it, so the
+        # guard no longer carries a dead stage-specific deployment rule.
+        self.set_stage("PUBLISH")
         self.assertAllowed(self.run_guard("exec-guard", self.payload(command="git push")))
 
     # --- .prumo/.sealed/ is reserved in every mode ----------------------------
@@ -545,7 +661,7 @@ class GuardCase(unittest.TestCase):
     # --- totality: the guard never tracebacks --------------------------------
 
     def test_malformed_payloads_never_crash(self):
-        for mode in ("record", "exec-guard", "write-guard"):
+        for mode in ("record", "exec-guard", "write-guard", "read-guard", "unknown-mode"):
             for blob in ("", "not json", "[]", "null", "42", '"str"', "{}",
                          '{"tool_input": "not a dict"}',
                          '{"tool_input": {"command": 42}}',

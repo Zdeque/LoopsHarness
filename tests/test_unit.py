@@ -66,7 +66,7 @@ class TestSubstitution(unittest.TestCase):
 
 class TestSpecDigest(unittest.TestCase):
     def _write_spec(self, tmp, body):
-        p = tmp / "04_spec.md"
+        p = tmp / "01_spec.md"
         p.write_text(body, encoding="utf-8")
         return p
 
@@ -104,6 +104,16 @@ class TestLintSpec(unittest.TestCase):
     def _valid_spec(self):
         return (
             "# spec\n\n"
+            "## 1. Objective, Repo Baseline & Success Signal\n\n"
+            "- **Objective:** Build core.\n"
+            "- **Target User & Context:** End user running locally.\n"
+            "- **Repo Baseline:** Fresh repository.\n"
+            "- **Success Signal / Measurement Anchor:** Tests pass.\n\n"
+            "## 2. Constraints & Explicit Exclusions\n\n"
+            "- **Hard Constraints:** Python standard library only.\n"
+            "- **Forbidden Approaches:** No network clients.\n\n"
+            "### Explicit Exclusions (Out of Scope for This Loop)\n\n"
+            "1. **Exclusion 1:** Network integration — *Reason:* no external service is required.\n\n"
             "## 3. Binary Acceptance Criteria\n\n"
             "| ID | Requirement Statement | Verification Method | Target Bolt |\n"
             "| :--- | :--- | :--- | :--- |\n"
@@ -121,7 +131,7 @@ class TestLintSpec(unittest.TestCase):
         self.assertEqual(prumo_core.lint_spec(self._valid_spec()), [])
 
     def test_pristine_template_fails(self):
-        text = (TEMPLATES / "artifacts" / "04_spec.md").read_text(encoding="utf-8")
+        text = (TEMPLATES / "artifacts" / "01_spec.md").read_text(encoding="utf-8")
         errors = prumo_core.lint_spec(text)
         self.assertTrue(errors, "pristine template must fail lint_spec")
 
@@ -153,35 +163,6 @@ class TestLintSpec(unittest.TestCase):
         spec_text = self._valid_spec().replace("`src/app.py`", "`path/to/file.py`")
         errors = prumo_core.lint_spec(spec_text)
         self.assertTrue(errors)
-
-
-class TestLintMetrics(unittest.TestCase):
-    def _valid(self):
-        return (
-            "## 2. Success Signal & Outcome Metrics\n\n"
-            "| Metric / Signal | Target | Observed Value | Measured Date | Source | Verdict |\n"
-            "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
-            "| Signups | `10` | `42` | `2026-01-01` | `analytics export` | `MET` |\n"
-            "| Retention | `50%` | `NOT MEASURED` | `YYYY-MM-DD` | — | `NOT MEASURED` |\n"
-        )
-
-    def test_valid_passes(self):
-        self.assertEqual(prumo_core.lint_metrics(self._valid()), [])
-
-    def test_undated_metric_fails(self):
-        bad = self._valid().replace("`2026-01-01`", "`YYYY-MM-DD`")
-        errors = prumo_core.lint_metrics(bad)
-        self.assertTrue(errors, "placeholder date must fail")
-
-    def test_missing_source_fails(self):
-        bad = self._valid().replace("`analytics export`", "`<fill in>`")
-        errors = prumo_core.lint_metrics(bad)
-        self.assertTrue(errors, "placeholder source must fail")
-
-    def test_not_measured_allowed(self):
-        # a NOT MEASURED row with placeholder date/source is fine
-        errors = prumo_core.lint_metrics(self._valid())
-        self.assertEqual(errors, [])
 
 
 class TestValidateApprover(unittest.TestCase):
@@ -234,6 +215,15 @@ class TestValidateConfig(unittest.TestCase):
         cfg["gate_timeout_sec"] = "abc"
         with self.assertRaises(SystemExit):
             self._quiet_validate(cfg)
+
+    def test_non_object_gate_and_plugin_entries_fail_cleanly(self):
+        for key in ("gates", "plugins"):
+            for entry in (None, 7, "x"):
+                with self.subTest(key=key, entry=entry):
+                    cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
+                    cfg[key] = [entry]
+                    with self.assertRaises(SystemExit):
+                        self._quiet_validate(cfg)
 
     def test_approvers_must_be_list(self):
         cfg = json.loads(json.dumps(prumo_core.DEFAULT_CONFIG))
@@ -332,7 +322,7 @@ class TestBoltAllowedFilesParser(unittest.TestCase):
     def _make_ws(self, tmp, spec_text):
         artifacts = tmp / "artifacts"
         artifacts.mkdir()
-        (artifacts / "04_spec.md").write_text(spec_text, encoding="utf-8")
+        (artifacts / "01_spec.md").write_text(spec_text, encoding="utf-8")
         ws = type("WS", (), {})()
         ws.artifact = lambda name, _a=artifacts: _a / name
         return ws
@@ -413,7 +403,7 @@ class TestSeedMissingFields(unittest.TestCase):
         return self._set_reference(
             text,
             1,
-            "docs/example.md — *why:* tells the scanner which constraints matter",
+            "docs/example.md — *why:* tells the specifier which constraints matter",
         )
 
     def test_pristine_template_missing_entries_in_seed_section_order(self):
@@ -464,7 +454,7 @@ class TestSeedMissingFields(unittest.TestCase):
                 text = self._set_reference(
                     text,
                     1,
-                    "docs/example.md — *why:* tells the scanner which constraints matter",
+                    "docs/example.md — *why:* tells the specifier which constraints matter",
                 )
                 self.assertIn("How this loop serves the core (§1)", prumo_core.seed_missing_fields(text))
 
@@ -485,7 +475,7 @@ class TestSeedMissingFields(unittest.TestCase):
         text = self._set_reference(
             text,
             1,
-            "docs/example.md — *why:* tells the scanner which constraints matter",
+            "docs/example.md — *why:* tells the specifier which constraints matter",
         )
         self.assertEqual(prumo_core.seed_missing_fields(text), [])
 
@@ -500,7 +490,7 @@ class TestSeedMissingFields(unittest.TestCase):
 
     def test_why_marker_is_lenient_and_case_insensitive(self):
         text = self._fill_scalar_fields(self._template())
-        text = self._set_reference(text, 1, "docs/example.md — WHY: scanner context")
+        text = self._set_reference(text, 1, "docs/example.md — WHY: specifier context")
         self.assertEqual(prumo_core.seed_missing_fields(text), [])
 
     def test_parenthetical_rationale_counts_empty(self):
@@ -587,7 +577,7 @@ class TestDefaultConfig(unittest.TestCase):
         self.assertIn("worker_constraints", prumo_core.DEFAULT_CONFIG)
         self.assertTrue(prumo_core.DEFAULT_CONFIG["worker_constraints"])
         self.assertIn(
-            "Never modify .prumo/artifacts/04_spec.md after human approval.",
+            "Never modify .prumo/artifacts/01_spec.md after human approval.",
             prumo_core.DEFAULT_CONFIG["worker_constraints"],
         )
 
@@ -598,31 +588,125 @@ class TestDefaultConfig(unittest.TestCase):
         self.assertFalse(prumo_core.worker_runner_configured(prumo_core.DEFAULT_CONFIG))
 
 
-class TestNextJsonShape(unittest.TestCase):
-    """Lightweight shape checks on compute_question using real artifact text."""
+class TestMachineVocabulary(unittest.TestCase):
+    """The 2.0 machine's public vocabulary is exact and non-overlapping."""
+
+    def test_stage_order_is_the_eight_stage_machine(self):
+        self.assertEqual(
+            prumo_core.STAGE_ORDER,
+            ["SEED", "SPEC", "SPEC_APPROVAL", "BUILD", "GATE", "REVIEW", "CHECK", "DONE"],
+        )
+
+    def test_stage_sets_match_their_roles(self):
+        self.assertEqual(prumo_core.WAIT_HUMAN_STAGES, {"SEED", "SPEC_APPROVAL", "CHECK"})
+        self.assertEqual(prumo_core.WORKER_STAGES, {"SPEC", "BUILD", "REVIEW"})
+        self.assertEqual(prumo_core.ADVANCE_STAGES, {"SPEC", "BUILD", "REVIEW"})
+        self.assertEqual(prumo_core.AMEND_SPEC_STAGES, {"BUILD", "CHECK", "GATE"})
+
+    def test_artifact_set_is_the_v2_contract(self):
+        self.assertEqual(
+            prumo_core.ARTIFACT_FILES,
+            ["00_seed.md", "01_spec.md", "02_evidence.md", "03_review.md"],
+        )
+        self.assertFalse(set(prumo_core.ARTIFACT_FILES) & {
+            "01_sinais.md", "02_prototype_log.md", "03_intent.md", "04_spec.md",
+            "05_evidence.md", "06_review.md", "07_release.md", "08_medicoes.md",
+            "09_next_loop.md",
+        })
+
+    def test_removed_stages_are_not_live_stages(self):
+        self.assertTrue(prumo_core.REMOVED_STAGES)
+        self.assertFalse(set(prumo_core.STAGE_ORDER) & prumo_core.REMOVED_STAGES)
+
+
+class TestDashboardDiscoverability(unittest.TestCase):
+    """The dashboard is the user's window: the machine must point at it."""
+
+    def test_question_text_ends_with_the_dashboard_hint(self):
+        q = {"text": "Pick one.", "purpose": "because", "options": [
+            {"label": "Yes", "recommended": True, "description": "d", "command": "seed"},
+        ]}
+        text = prumo_core._format_question_text(q)
+        self.assertIn("watch it live:", text)
+        self.assertIn("prumo.py dashboard", text)
+        self.assertIn("glossary", text)
+        # the hint trails the question; it never precedes the decision itself
+        self.assertLess(text.index("Pick one."), text.index("watch it live:"))
+
+    def test_glossary_covers_the_machine_vocabulary(self):
+        terms = set()
+        groups = []
+        for group, entries in prumo_core._DASHBOARD_GLOSSARY:
+            groups.append(group)
+            for term, definition in entries:
+                terms.add(term)
+                self.assertGreater(len(definition), 40,
+                                   f"glossary entry '{term}' is too thin to teach")
+        for needed in (
+            "run", "stage", "build pass", "attempt",
+            "human checkpoint ◎", "worker stage ▸", "gate ⚙", "Done",
+            "spec freeze", "spec hash", "sealed evidence", "blind review",
+            "circuit breaker", "audit log", "approver",
+            "next-bolt", "steer", "amend-spec", "close-loop", "drop",
+            "seed", "spec", "evidence", "bolt report", "review",
+            "project core", "North Star",
+        ):
+            self.assertIn(needed, terms, f"glossary must define '{needed}'")
+        self.assertTrue(any("decision" in g.lower() for g in groups))
+
+    def test_glossary_bridges_tokens_and_friendly_names(self):
+        text = " ".join(
+            definition
+            for _group, entries in prumo_core._DASHBOARD_GLOSSARY
+            for _term, definition in entries
+        )
+        # the machine's tokens must be mapped to the friendly page words
+        self.assertIn("loop", text)
+        self.assertIn("bolt", text)
+
+
+class TestV2ContractParsing(unittest.TestCase):
+    """Small pure checks on the v2 frozen-contract helpers."""
 
     def test_opt_shape(self):
         o = prumo_core._opt("label", True, "desc", "cmd")
         self.assertEqual(set(o), {"label", "recommended", "description", "command"})
 
-    def test_parse_scan_options(self):
+    def test_count_bolt_headings(self):
         text = (
-            "### Option A: `CLI tool`\n"
-            "- **Prototype Effort:** `S`\n"
-            "- **Primary Unknown to Test in Prototype:** will users care\n\n"
-            "### Option B: `Web`\n"
+            "## 4. Bolt Execution Plan\n\n"
+            "### `Bolt 01`: `Foundation`\n"
+            "content\n"
+            "### `Bolt 02`: `Feature`\n"
         )
-        opts = prumo_core.parse_scan_options(text)
-        self.assertEqual(len(opts), 2)
-        self.assertEqual(opts[0]["letter"], "Option A")
-        self.assertEqual(opts[0]["title"], "CLI tool")
-        self.assertEqual(opts[0]["effort"], "S")
+        self.assertEqual(prumo_core.count_bolt_headings(text), 2)
 
-    def test_parse_candidates(self):
-        text = "### Candidate A: `More prumo_core`\n### Candidate B: `Stop`\n"
-        cands = prumo_core.parse_candidates(text)
-        self.assertEqual(len(cands), 2)
-        self.assertEqual(cands[0]["label"], "Candidate A")
+    def _ws_with_spec(self, tmp, text):
+        artifacts = tmp / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "01_spec.md").write_text(text, encoding="utf-8")
+        ws = type("WS", (), {})()
+        ws.artifact = lambda name, _a=artifacts: _a / name
+        return ws
+
+    def test_planned_contract_problem_accepts_a_verifiable_frozen_contract(self):
+        text = "## 4. Bolt Execution Plan\n\n### `Bolt 01`: `Foundation`\n### `Bolt 02`: `Feature`\n"
+        with tempfile.TemporaryDirectory() as d:
+            ws = self._ws_with_spec(Path(d), text)
+            state = {"spec_hash": prumo_core.spec_digest_text(text)}
+            problem, planned = prumo_core._planned_contract_problem(ws, state)
+            self.assertEqual(problem, "")
+            self.assertEqual(planned, 2)
+            self.assertEqual(prumo_core.frozen_planned_bolt_count(ws, state), 2)
+
+    def test_planned_contract_problem_reports_digest_mismatch(self):
+        text = "## 4. Bolt Execution Plan\n\n### `Bolt 01`: `Foundation`\n"
+        with tempfile.TemporaryDirectory() as d:
+            ws = self._ws_with_spec(Path(d), text)
+            state = {"spec_hash": "0" * 64}
+            problem, planned = prumo_core._planned_contract_problem(ws, state)
+            self.assertIn("digest mismatch", problem)
+            self.assertEqual(planned, 0)
 
 
 if __name__ == "__main__":

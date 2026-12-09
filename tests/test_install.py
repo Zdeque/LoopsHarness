@@ -109,18 +109,31 @@ class InstallCase(unittest.TestCase):
         r = self.install("--platform", "devin")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.target / ".devin" / "skills" / "prumo" / "SKILL.md").exists())
-        for role in ("scanner", "prototyper", "specifier", "builder", "reviewer", "publisher", "analyst"):
+        for role in ("specifier", "builder", "reviewer"):
             self.assertTrue((self.target / ".devin" / "agents" / f"prumo-{role}.md").exists(),
                             f"prumo-{role}.md missing")
-        self.assertTrue((self.target / ".devin" / "hooks.v1.json").exists())
+        for role in ("scanner", "prototyper", "publisher", "analyst"):
+            self.assertFalse((self.target / ".devin" / "agents" / f"prumo-{role}.md").exists(),
+                             f"obsolete prumo-{role}.md must not be installed")
+        hooks_path = self.target / ".devin" / "hooks.v1.json"
+        self.assertTrue(hooks_path.exists())
+        hooks_text = hooks_path.read_text(encoding="utf-8")
+        self.assertIn("read-guard", hooks_text)
+        self.assertIn("write-guard", hooks_text)
+        self.assertIn("exec-guard", hooks_text)
         self.assertTrue((self.target / ".prumo" / "hooks" / "devin_guard.py").exists())
-        self.assertIn(".prumo/.approvals/", (self.target / ".gitignore").read_text(encoding="utf-8"))
+        gitignore = (self.target / ".gitignore").read_text(encoding="utf-8")
+        for entry in (".prumo/.approvals/", ".prumo/.sealed/", ".prumo/.tmp/"):
+            self.assertIn(entry, gitignore)
 
     def test_platform_codex_skips_devin_files(self):
         r = self.install("--platform", "codex")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.target / ".devin").exists(), ".devin should not exist for codex platform")
         self.assertTrue((self.target / "AGENTS.md").exists())
+        gitignore = (self.target / ".gitignore").read_text(encoding="utf-8")
+        for entry in (".prumo/.approvals/", ".prumo/.sealed/", ".prumo/.tmp/"):
+            self.assertIn(entry, gitignore)
 
     def test_hooks_merge_preserves_existing(self):
         self.target.mkdir(parents=True)

@@ -154,7 +154,7 @@ class TestSeedPhaseTransitions(CoreGateCase):
         q = self.next_json()["question"]
         ready = [o for o in q["options"] if o["label"] == "00_seed.md is ready"][0]
         self.assertFalse(ready["recommended"],
-                         "an incomplete seed must not recommend starting SCAN")
+                         "an incomplete seed must not recommend starting SPEC")
         self.assertTrue(q["options"][0]["recommended"],
                         "the recommendation is always first, and it is 'Not yet'")
         self.assertEqual(q["options"][0]["label"], "Not yet")

@@ -1,6 +1,6 @@
 """Tests for `amend-spec`: the one controlled escape hatch from the frozen spec.
 
-Freezing 04_spec.md by SHA-256 stops silent scope creep, but a real 0-to-1
+Freezing 01_spec.md by SHA-256 stops silent scope creep, but a real 0-to-1
 build legitimately discovers a missing helper file or an interface that cannot
 work. Without an explicit, audited path for that discovery the orchestrator
 deadlocks. Because this is the only feature that deliberately loosens a
@@ -27,7 +27,7 @@ from tests.test_prumo_flow import (
     write_state_polled,
 )
 
-SPEC = "04_spec.md"
+SPEC = "01_spec.md"
 
 
 class AmendSpecTestCase(PrumoTestCase):
@@ -50,13 +50,15 @@ class AmendSpecTestCase(PrumoTestCase):
     def spec_path(self):
         return self.target / ".prumo" / "artifacts" / SPEC
 
-    def spec_text(self):
+    def spec_text(self, planned=None):
+        if planned is not None:
+            return super().spec_text(planned)
         return self.spec_path().read_text(encoding="utf-8")
 
     def edit_spec(self, old, new):
         """Apply a real contract edit (the kind a bolt discovers it needs)."""
         text = self.spec_text()
-        self.assertIn(old, text, "test setup: contract edit target not found in 04_spec.md")
+        self.assertIn(old, text, "test setup: contract edit target not found in 01_spec.md")
         self.spec_path().write_text(text.replace(old, new, 1), encoding="utf-8")
 
     def amend_bolt1_files(self, extra="src/helpers.py"):
@@ -185,9 +187,9 @@ class TestAmendSpecHappyPath(AmendSpecTestCase):
         self.assertEqual(load_state(self.target)["retries"], 1,
                          "an amendment is not a success; the failure budget persists")
 
-    def test_amending_from_bolt_check_binds_the_next_bolt(self):
+    def test_amending_from_check_binds_the_next_bolt(self):
         state = self.goto_frozen_build()
-        state["stage"] = "BOLT_CHECK"
+        state["stage"] = "CHECK"
         state["bolt"] = 1
         write_state_polled(self.target, state)
         self.amend_bolt1_files()
@@ -198,7 +200,28 @@ class TestAmendSpecHappyPath(AmendSpecTestCase):
         self.assertEqual(after["stage"], "BUILD")
         self.assertEqual(after["bolt"], 1, "the amendment does not advance the bolt")
         amended = [ln for ln in self.audit_lines() if "| SPEC_AMENDED |" in ln]
-        self.assertIn("from_stage=BOLT_CHECK", amended[0])
+        self.assertIn("from_stage=CHECK", amended[0])
+
+    def test_amending_from_gate_recovers_a_tamper_blocked_gate(self):
+        """GATE is a lawful amendment stage: the human can correct the contract."""
+        self.goto_build()  # observed GATE, with the frozen spec in place
+        before = load_state(self.target)
+        self.assertEqual(before["stage"], "GATE")
+        self.amend_bolt1_files()
+        # The unaudited edit is a tamper as far as the digest is concerned;
+        # amend-spec is the explicit recovery path, not a freeze bypass.
+        r = self.must("amend-spec", "--reason", "bolt 01 needs a helper", "--approved-by", "Ana")
+        self.assertIn("back to the builder", r.stdout)
+        state = load_state(self.target)
+        self.assertEqual(state["stage"], "BUILD")
+        self.assertNotEqual(state["spec_hash"], before["spec_hash"])
+        amended = [ln for ln in self.audit_lines() if "| SPEC_AMENDED |" in ln]
+        self.assertIn("from_stage=GATE", amended[0])
+        # Rebuild honestly and the new frozen digest passes the gate.
+        self.fill_bolt(1)
+        self.must_mutate("advance")
+        self.must_mutate("gate")
+        self.assertEqual(load_state(self.target)["stage"], "REVIEW")
 
 
 class TestAmendSpecRefusals(AmendSpecTestCase):
@@ -220,15 +243,16 @@ class TestAmendSpecRefusals(AmendSpecTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("invalid in stage SPEC_APPROVAL", r.stderr)
 
-        # GATE / REVIEW / PUBLISH: past the point where a contract change lands
-        for stage in ("GATE", "REVIEW", "PUBLISH", "MEASURE", "DONE"):
+        # Other machine stages cannot amend; GATE remains legal in v2.
+        self.amend_bolt1_files()
+        for stage in ("SPEC", "REVIEW", "DONE"):
             state = load_state(self.target)
             state["stage"] = stage
             write_state_polled(self.target, state)
             r = self.run_cmd("amend-spec", "--reason", "x", "--approved-by", "Ana")
             self.assertEqual(r.returncode, 1, stage)
             self.assertIn(f"invalid in stage {stage}", r.stderr)
-            self.assertIn("BOLT_CHECK, BUILD", r.stderr, "the message must name the legal stages")
+            self.assertIn("BUILD, CHECK, GATE", r.stderr, "the message must name the legal stages")
 
     def test_empty_reason_is_refused(self):
         state = self.goto_frozen_build()
@@ -319,7 +343,7 @@ class TestAmendSpecRefusals(AmendSpecTestCase):
         old_hash, old_text = state["spec_hash"], self.spec_text()
         r = self.run_cmd("amend-spec", "--reason", "just logging", "--approved-by", "Ana")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("04_spec.md is unchanged", r.stderr)
+        self.assertIn("01_spec.md is unchanged", r.stderr)
         self.assertEqual(load_state(self.target)["spec_hash"], old_hash)
         self.assertEqual(self.spec_text(), old_text)
         # it is recorded as a no-op, never as an amendment
@@ -418,7 +442,7 @@ class TestAmendSpecKeepsTheFreezeHonest(AmendSpecTestCase):
         r = self.run_cmd("amend-spec", "--reason", "a second, different reason",
                          "--approved-by", "Ana")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("04_spec.md is unchanged", r.stderr)
+        self.assertIn("01_spec.md is unchanged", r.stderr)
         self.assertIn(first_hash[:12], r.stderr)
         self.assertEqual(load_state(self.target)["spec_hash"], first_hash)
 
@@ -457,12 +481,12 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
         self.assertIn("--approved-by {approver}", opt["command"])
         self.assertIn("--reason \"{feedback}\"", opt["command"])
         self.assertIn("Amend the spec", opt["label"])
-        self.assertIn(".prumo/artifacts/04_spec.md", payload["artifacts"])
+        self.assertIn(".prumo/artifacts/01_spec.md", payload["artifacts"])
 
-    def test_bolt_check_next_json_offers_amend(self):
+    def test_check_next_json_offers_amend(self):
         self.goto_frozen_build()
         state = load_state(self.target)
-        state["stage"] = "BOLT_CHECK"
+        state["stage"] = "CHECK"
         write_state_polled(self.target, state)
         payload = json.loads(self.must("next", "--json").stdout)
         self.assertEqual(payload["directive"], "WAIT_HUMAN")
@@ -481,7 +505,7 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
 
     def test_other_stages_do_not_offer_amend(self):
         self.goto_frozen_build()
-        for stage in ("SPEC_APPROVAL", "DEPLOY_CONFIRM", "CLOSE_LOOP", "SEED"):
+        for stage in ("SPEC_APPROVAL", "REVIEW", "DONE", "SEED"):
             state = load_state(self.target)
             state["stage"] = stage
             write_state_polled(self.target, state)
@@ -493,7 +517,7 @@ class TestAmendSpecIsOffered(AmendSpecTestCase):
     def test_worker_stages_other_than_build_offer_no_options(self):
         """A dispatch offers `options` only where an escape hatch exists."""
         self.goto_frozen_build()
-        for stage in ("SCAN", "PROTOTYPE", "SPEC", "REVIEW", "PUBLISH", "MEASURE"):
+        for stage in ("SPEC", "REVIEW"):
             state = load_state(self.target)
             state["stage"] = stage
             write_state_polled(self.target, state)
@@ -525,7 +549,7 @@ class TestAmendSpecGuard(unittest.TestCase):
         """Reuse the guard's own harness so the token flow is the real one."""
         from tests.test_devin_guard import GuardCase
 
-        class Probe(GuardCase):
+        class Probe(GuardCase, unittest.TestCase):
             def runTest(self):
                 pass
 

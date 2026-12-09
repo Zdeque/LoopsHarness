@@ -17,4 +17,4 @@ Artifacts are read by a human who must make a decision and by later workers who 
 
 delve, leverage, seamless, seamlessly, robust, streamline, empower, unlock, elevate, tapestry, testament, pivotal, game-changer, cutting-edge, revolutionary, transformative, holistic, synergy, paradigm, landscape, realm, navigate the, in today's, it's worth noting, it is worth noting, needless to say, at the end of the day, quietly, deeply, truly, arguably, furthermore, moreover, ultimately, not just, more than just.
 
-These warnings never block a stage. Subjective words inside `04_spec.md` acceptance criteria are different: they block, because an acceptance criterion must be checkable as PASS or FAIL.
+These warnings never block a stage. Subjective words inside `01_spec.md` acceptance criteria are different: they block, because an acceptance criterion must be checkable as PASS or FAIL.

@@ -11,6 +11,12 @@
       "hooks": [
         { "type": "command", "command": "python .prumo/hooks/devin_guard.py write-guard" }
       ]
+    },
+    {
+      "matcher": "^(read|grep|glob|Read|Grep|Glob)$",
+      "hooks": [
+        { "type": "command", "command": "python .prumo/hooks/devin_guard.py read-guard" }
+      ]
     }
   ],
   "PostToolUse": [

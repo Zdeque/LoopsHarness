@@ -24,11 +24,10 @@ from tests.test_prumo_flow import (
     write_state_polled,
     NORTH_STAR_HEADER,
     CORE_ABOUT,
-    ALL_STAGES,
     FIRST_DEFAULT_CONSTRAINT,
 )
 
-WORKER_STAGES = ["SCAN", "PROTOTYPE", "SPEC", "BUILD", "REVIEW", "PUBLISH", "MEASURE"]
+WORKER_STAGES = ["SPEC", "BUILD", "REVIEW"]
 
 # A fake worker: copies the prompt file to the path given as argv[2], records
 # its PRUMO_* environment beside it, then exits with argv[3] (default 0).
@@ -83,10 +82,10 @@ class RunWorkerCase(PrumoTestCase):
     def audit_text(self):
         return (self.target / ".prumo" / "audit.log").read_text(encoding="utf-8")
 
-    def goto_valid_scan(self):
-        """Reach a worker stage whose output an advance accepts (SCAN)."""
+    def goto_valid_spec(self):
+        """Reach a worker stage whose output an advance accepts (SPEC)."""
         self.fill_seed()
-        self.must_mutate("seed")  # SEED -> SCAN
+        self.must_mutate("seed")  # SEED -> SPEC
 
 
 class TestDefaultIsInert(RunWorkerCase):
@@ -113,7 +112,7 @@ class TestDefaultIsInert(RunWorkerCase):
             # is nothing to offer — see build_next_json). `context` is the
             # read-only bearings block carried by every directive.
             expected = {"directive", "stage", "loop", "bolt", "message", "approver_hint",
-                        "context", "role", "subagent_profile", "prompt"}
+                        "context", "dashboard", "role", "subagent_profile", "prompt"}
             if stage == "BUILD":
                 expected |= {"artifacts", "options"}
             self.assertEqual(set(payload), expected, stage)
@@ -174,12 +173,12 @@ class TestRunWorkerSuccess(RunWorkerCase):
     def test_success_advances_and_chains(self):
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture))
-        self.goto_valid_scan()  # SEED -> SCAN, 01_sinais.md is the seeded template
-        self.fill_sinais()      # the worker's deliverable, already valid
+        self.goto_valid_spec()  # SEED -> SPEC, 01_spec.md is the seeded template
+        self.fill_spec()      # the worker's deliverable, already valid
         self.must("next")       # poll: run-worker requires a fresh poll
         r = self.must("run-worker", "--json")
         state = load_state(self.target)
-        self.assertEqual(state["stage"], "CHOOSE_SCOPE", r.stderr)
+        self.assertEqual(state["stage"], "SPEC_APPROVAL", r.stderr)
         self.assert_no_prompt_left()
         # the chained directive came back in the same call (after the run's own
         # confirmation lines)
@@ -193,48 +192,48 @@ class TestRunWorkerSuccess(RunWorkerCase):
     def test_child_receives_the_verbatim_prompt(self):
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture))
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.must("next")
         self.must("run-worker")
         self.assertTrue(capture.exists(), "the fake worker must have received the prompt")
         prompt = capture.read_text(encoding="utf-8")
         self.assertIn(NORTH_STAR_HEADER, prompt)
         self.assertIn(CORE_ABOUT, prompt)
-        self.assertTrue(prompt.startswith("DISPATCH_WORKER [SCAN]"), prompt[:60])
-        self.assertIn("Role: scanner", prompt)
+        self.assertTrue(prompt.startswith("DISPATCH_WORKER [SPEC]"), prompt[:60])
+        self.assertIn("Role: specifier", prompt)
         self.assertIn(FIRST_DEFAULT_CONSTRAINT, prompt)
 
     def test_child_receives_worker_environment(self):
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture))
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.must("next")
         self.must("run-worker")
         env_text = (self.target / "captured.md.env").read_text(encoding="utf-8")
         self.assertIn("PRUMO_MODE=worker", env_text)
-        self.assertIn("PRUMO_WORKER_STAGE=SCAN", env_text)
+        self.assertIn("PRUMO_WORKER_STAGE=SPEC", env_text)
 
     def test_advance_validation_is_the_real_one(self):
         """A worker that exits 0 but delivers nothing must not advance."""
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture))
-        self.goto_valid_scan()  # 01_sinais.md is still the untouched template
+        self.goto_valid_spec()  # 01_spec.md is still the untouched template
         self.must("next")
         r = self.run_cmd("run-worker")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+        self.assertEqual(load_state(self.target)["stage"], "SPEC")
         self.assert_no_prompt_left()
 
     def test_resolved_command_is_printed(self):
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture))
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.must("next")
         r = self.must("run-worker")
-        self.assertIn("run-worker [SCAN]:", r.stdout)
+        self.assertIn("run-worker [SPEC]:", r.stdout)
         # the child's environment is never echoed
         self.assertNotIn("PRUMO_MODE=worker", r.stdout)
 
@@ -245,13 +244,13 @@ class TestRunWorkerFailure(RunWorkerCase):
     def test_child_nonzero_exit_does_not_advance(self):
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture, exit_code=1))
-        self.goto_valid_scan()
-        self.fill_sinais()  # even a valid deliverable must not advance
+        self.goto_valid_spec()
+        self.fill_spec()  # even a valid deliverable must not advance
         self.must("next")
         r = self.run_cmd("run-worker")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("exited with code 1", r.stderr)
-        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+        self.assertEqual(load_state(self.target)["stage"], "SPEC")
         self.assert_no_prompt_left()
         # audit + last_error record the failure
         self.assertIn("WORKER_RUN_FAIL", self.audit_text())
@@ -268,43 +267,43 @@ class TestRunWorkerFailure(RunWorkerCase):
             "{prompt_file}", shlex.quote(str(self.target / "ran.flag")),
         ])
         self.set_runner(sleeper)
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.must("next")
         r = self.run_cmd("run-worker", "--timeout", "1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("timed out", r.stderr)
-        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+        self.assertEqual(load_state(self.target)["stage"], "SPEC")
         self.assert_no_prompt_left()
         self.assertIn("WORKER_RUN_FAIL", self.audit_text())
 
     def test_malformed_template_fails_cleanly(self):
         # unbalanced quote: shlex.split raises before anything is written
         self.set_runner(f"{shlex.quote(sys.executable)} -c 'unterminated {{prompt_file}}")
-        self.goto_valid_scan()
+        self.goto_valid_spec()
         self.must("next")
         r = self.run_cmd("run-worker")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("not a valid command template", r.stderr)
-        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+        self.assertEqual(load_state(self.target)["stage"], "SPEC")
         self.assert_no_prompt_left()
         self.assertIn("WORKER_RUN_FAIL", self.audit_text())
 
     def test_unstartable_command_fails_cleanly(self):
         self.set_runner("/nonexistent/worker-binary {prompt_file}")
-        self.goto_valid_scan()
+        self.goto_valid_spec()
         self.must("next")
         r = self.run_cmd("run-worker")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("could not start", r.stderr)
-        self.assertEqual(load_state(self.target)["stage"], "SCAN")
+        self.assertEqual(load_state(self.target)["stage"], "SPEC")
         self.assert_no_prompt_left()
 
     def test_failure_appends_to_existing_last_error(self):
         """A prior last_error.txt (e.g. a REVIEW BLOCKED) must survive."""
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture, exit_code=1))
-        self.goto_valid_scan()
+        self.goto_valid_spec()
         self.write_artifact("last_error.txt", "STATUS: BLOCKED\nearlier findings\n")
         self.must("next")
         r = self.run_cmd("run-worker")
@@ -322,8 +321,8 @@ class TestRunWorkerFailure(RunWorkerCase):
         """A stale failure must not ride into the next builder's prompt."""
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture))
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.write_artifact("last_error.txt", "Gate/plugin failure: Lint\nstale\n")
         self.must("next")
         self.must("run-worker")
@@ -333,8 +332,8 @@ class TestRunWorkerFailure(RunWorkerCase):
     def test_failure_keeps_last_error(self):
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture, exit_code=1))
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.write_artifact("last_error.txt", "Gate/plugin failure: Lint\nstale\n")
         self.must("next")
         self.run_cmd("run-worker")
@@ -347,7 +346,7 @@ class TestRunWorkerFailure(RunWorkerCase):
         the advance validation failure is what the next worker must read."""
         capture = self.target / "captured.md"
         self.set_runner(self.fake_runner(capture))
-        self.goto_valid_scan()  # 01_sinais.md left at the template: advance refuses
+        self.goto_valid_spec()  # 01_spec.md left at the template: advance refuses
         self.write_artifact("last_error.txt", "prior failure\n")
         self.must("next")
         r = self.run_cmd("run-worker")
@@ -362,7 +361,7 @@ class TestRunWorkerGuards(RunWorkerCase):
 
     def test_refused_in_worker_mode(self):
         self.set_runner(self.fake_runner(self.target / "captured.md"))
-        self.goto_valid_scan()
+        self.goto_valid_spec()
         r = self.run_cmd("run-worker", env_extra={"PRUMO_MODE": "worker"})
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("anti-recursion", r.stderr)
@@ -378,7 +377,7 @@ class TestRunWorkerGuards(RunWorkerCase):
 
     def test_requires_a_fresh_poll(self):
         self.set_runner(self.fake_runner(self.target / "captured.md"))
-        self.goto_valid_scan()
+        self.goto_valid_spec()
         self.must("next")
         # the first run mutates nothing visible, so make the state stale by
         # mutating it directly the way a racing process would
@@ -393,7 +392,7 @@ class TestRunWorkerGuards(RunWorkerCase):
 
     def test_breaker_blocks_run_worker(self):
         self.set_runner(self.fake_runner(self.target / "captured.md"))
-        self.goto_valid_scan()
+        self.goto_valid_spec()
         state = load_state(self.target)
         state["circuit_broken"] = True
         write_state_polled(self.target, state)
@@ -422,8 +421,8 @@ class TestNoShell(RunWorkerCase):
             shlex.quote(";"), "touch", shlex.quote(str(marker)),
         ])
         self.set_runner(template)
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.must("next")
         r = self.must("run-worker")
         self.assertTrue(capture.exists(), r.stdout + r.stderr)
@@ -431,7 +430,7 @@ class TestNoShell(RunWorkerCase):
             marker.exists(),
             "a shell interpreted the template: '; touch' ran",
         )
-        self.assertEqual(load_state(self.target)["stage"], "CHOOSE_SCOPE")
+        self.assertEqual(load_state(self.target)["stage"], "SPEC_APPROVAL")
 
     def test_rm_rf_in_template_is_not_executed(self):
         """A destructive fragment after the placeholder is a literal argument."""
@@ -445,8 +444,8 @@ class TestNoShell(RunWorkerCase):
             ";", "rm", "-rf", shlex.quote(str(sentinel)),
         ])
         self.set_runner(template)
-        self.goto_valid_scan()
-        self.fill_sinais()
+        self.goto_valid_spec()
+        self.fill_spec()
         self.must("next")
         self.must("run-worker")
         self.assertTrue(sentinel.exists(), "the template was executed by a shell")

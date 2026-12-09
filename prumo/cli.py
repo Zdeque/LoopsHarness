@@ -26,9 +26,14 @@ TEMPLATES_DIR = PAYLOAD / "templates"
 ARTIFACT_TEMPLATES = TEMPLATES_DIR / "artifacts"
 
 ARTIFACT_FILES = [
-    "00_seed.md", "01_sinais.md", "02_prototype_log.md", "03_intent.md",
-    "04_spec.md", "05_evidence.md", "06_review.md", "07_release.md",
-    "08_medicoes.md", "09_next_loop.md",
+    "00_seed.md", "01_spec.md", "02_evidence.md", "03_review.md",
+]
+
+# The 2.0 machine has exactly three worker roles, and the payload ships exactly
+# these profiles. Keep this list explicit so a removed role can never reappear
+# in a new workspace by accident.
+AGENT_PROFILE_FILES = [
+    "prumo-specifier.md", "prumo-builder.md", "prumo-reviewer.md",
 ]
 
 
@@ -201,29 +206,30 @@ def copy_platform_files(target, platform):
     """Install the AGENTS.md managed block and, for devin, the .devin/ files."""
     result = install_agents_block(target)
     print(f"AGENTS.md managed block: {result}")
+    # Gitignore harness-internal runtime directories regardless of platform so
+    # blind-review sealed files, temp prompts, and approvals never leak into
+    # git status or `git ls-files --others --exclude-standard`.
+    ensure_gitignore_entry(target, ".prumo/.approvals/")
+    ensure_gitignore_entry(target, ".prumo/.sealed/")
+    ensure_gitignore_entry(target, ".prumo/.tmp/")
     if platform in ("devin", "all"):
         devin_src = TEMPLATES_DIR / "devin"
         devin_dest = target / ".devin"
         # skill
         copy_file(devin_src / "skills" / "prumo" / "SKILL.md",
                   devin_dest / "skills" / "prumo" / "SKILL.md", overwrite=True)
-        # agent profiles
+        # v2 agent profiles (never the removed v1 roles)
         agents_dir = devin_src / "agents"
-        if agents_dir.is_dir():
-            for f in sorted(agents_dir.iterdir()):
-                if f.is_file() and f.name.startswith("prumo-") and f.name.endswith(".md"):
-                    copy_file(f, devin_dest / "agents" / f.name, overwrite=True)
+        for name in AGENT_PROFILE_FILES:
+            src = agents_dir / name
+            if src.is_file():
+                copy_file(src, devin_dest / "agents" / name, overwrite=True)
         # hook guard script -> .prumo/hooks/devin_guard.py
         copy_file(CORE_DIR / "hooks" / "devin_guard.py",
                   target / ".prumo" / "hooks" / "devin_guard.py",
                   executable=True, overwrite=True)
         # hooks.v1.json merged, never overwritten
         merge_hooks_json(target)
-        # gitignore for approval records
-        ensure_gitignore_entry(target, ".prumo/.approvals/")
-        # gitignore for the blind-review seal: during REVIEW the gate evidence
-        # and the bolt report live in .prumo/.sealed/ (see prumo.py).
-        ensure_gitignore_entry(target, ".prumo/.sealed/")
 
 
 def run_init(target):
@@ -262,7 +268,8 @@ def main(argv=None):
     p.add_argument("--version", action="version", version=f"prumo-ai {__version__}")
     p.add_argument("target", nargs="?", help="Target directory (created if missing).")
     p.add_argument("--platform", choices=["codex", "devin", "all"], default="all")
-    p.add_argument("--force", action="store_true", help="Overwrite existing config.json / AGENTS.md.")
+    p.add_argument("--force", action="store_true",
+                   help="Overwrite existing config.json (AGENTS.md managed block is always updated).")
     p.add_argument("--mkdir", action="store_true", help="Accepted for compatibility; the target is always created when missing.")
     args = p.parse_args(argv)
 
@@ -287,6 +294,9 @@ def main(argv=None):
     run_init(target)
 
     print(f"Prumo installed into {target}")
+    print("Start the loop:   python .prumo/prumo.py next")
+    print("Watch it live:    python .prumo/prumo.py dashboard  "
+          "(read-only page, with a glossary of the machine's words)")
 
 
 if __name__ == "__main__":
